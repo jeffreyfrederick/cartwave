@@ -1,0 +1,30 @@
+# Build output
+/target/
+**/*.rs.bk
+
+# Profiler output
+*.etl
+*.pdb
+*.json.gz
+perf.data*
+*.trace/
+
+# Local config and secrets
+.env
+.env.*
+*.local.toml
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Logs
+*.log

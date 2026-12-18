@@ -1,0 +1,1151 @@
+//! Studio tracks on the engine side (VISION.md "Tracks
+//! are instruments"): each studio track has a **pool of voices**, built and
+//! grown on the UI thread, and a voice allocator that runs on the audio
+//! thread at every frame tick.
+//!
+//! - **Unlimited polyphony by default.** The UI sizes each pool from the
+//!   track's clips (the most notes sounding at once, plus headroom) and sends
+//!   a bigger rack whenever a pool would be too small (`Command::Rack`). The
+//!   audio thread moves the sounding voices into the new rack (no allocation:
+//!   voices are plain data) and returns the old one to the UI thread to free.
+//! - **Voices setting.** A track's cap (`TrackCtl::cap`, 0 = unlimited) limits
+//!   how many of its pool's voices it uses.
+//! - **Stealing.** If every usable voice is busy (the pool hasn't grown yet, or
+//!   the cap is reached), a new note takes the **quietest** voice: one in its
+//!   release tail before a held one, the oldest among equals.
+//! - **Mixing.** Every voice adds its channel's DAC curve, alone, times its
+//!   track's gain, into one shared step buffer (`chip::voice`). Gains are
+//!   de-zippered: a change ramps over the next audio block in 4 steps.
+//!
+//! Live controls (gain, audible, the channel controls, the cap) are atomics in
+//! `TrackCtl`, written by the UI thread whenever it likes; meters go the other
+//! way through the same struct.
+//!
+//! **Audio effects (batch 4).** A track with effects has a [`TrackFx`]: its
+//! voices play into the track's own step buffers instead of the shared bus,
+//! at unity gain and centred; the buffers are filtered as the bus is, run
+//! through the chain, and the track's fader and pan come after the chain (as
+//! in the reference: the devices, then the mixer). A track without effects
+//! has none and plays into the shared bus exactly as before.
+
+use crate::fx::Chain;
+use crate::song::StudioLane;
+use chip::auto::{self as auto, AutoTarget, LaneAuto};
+use chip::blep::{Blep, DELAY as BLEP_DELAY, MAX_FRAMES};
+use chip::filter::{FilterMode, OutputFilter};
+use chip::tables::CPU_HZ_NTSC;
+use chip::dmc::ROM_SIZE;
+use chip::driver::{Note, ParamId, Song};
+use chip::instrument::NONE;
+use chip::samples::{SampleRef, SAMPLE_COUNT, USER_SLOTS};
+use chip::voice::{pan_split, StepOut, Voice, VoiceKind};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU16, AtomicU32, AtomicU8, Ordering};
+use std::sync::Arc;
+
+/// Channel controls per track (the driver's lane row).
+pub const PARAMS: usize = ParamId::ALL.len();
+
+/// The pan range: −`PAN_MAX` (left) … +`PAN_MAX` (right), the UI's.
+pub const PAN_MAX: i8 = 50;
+
+/// The pan law (Batch 4b §4): equal power, −3 dB at centre. The channel
+/// gains are `√2·cos θ` and `√2·sin θ`, θ from 0 (left) to π/2 (right), so a
+/// centred track is at unity in each channel (exactly 1.0: the mono build's
+/// level) and a hard-panned one is +3 dB in its side and silent in the other;
+/// `l² + r²` is 2 everywhere (constant power).
+pub fn pan_gains(pan: i8) -> (f64, f64) {
+    if pan == 0 {
+        return (1.0, 1.0);
+    }
+    let x = pan.clamp(-PAN_MAX, PAN_MAX) as f64 / PAN_MAX as f64;
+    let theta = (x + 1.0) * core::f64::consts::FRAC_PI_4;
+    let k = core::f64::consts::SQRT_2;
+    (k * chip::math::cos(theta), k * chip::math::sin(theta))
+}
+
+/// Unison (Batch 4b §5): 1–4 voices per note.
+pub const UNISON_MAX: u8 = 4;
+/// Detune: the unison voices spread over 0–50 cents (total width).
+pub const DETUNE_MAX: u8 = 50;
+/// Drift: a slow per-voice pitch wander of 0–10 cents.
+pub const DRIFT_MAX: u8 = 10;
+
+/// The unison gain trim: `n` voices of one note at `1/√n` each, so a unison
+/// note keeps one voice's loudness (detuned voices add in power), and one
+/// voice is exactly unity (the gain-staging scheme, B4B-D*).
+pub fn unison_trim(n: u8) -> f64 {
+    match n.clamp(1, UNISON_MAX) {
+        1 => 1.0,
+        n => 1.0 / (n as f64).sqrt(),
+    }
+}
+
+/// Unison voice `k` of `n`'s detune in cents: spread evenly over `detune`
+/// cents, centred on the note (0 for a single voice).
+pub fn unison_cents(k: u8, n: u8, detune: u8) -> f64 {
+    if n <= 1 || detune == 0 {
+        return 0.0;
+    }
+    detune as f64 * (k as f64 / (n - 1) as f64 - 0.5)
+}
+
+/// Voice `slot`'s drift in cents at frame tick `tick`: two slow sines (about
+/// 0.11 and 0.27 Hz at the 60.1 Hz frame rate) with per-voice phases, scaled
+/// to ±`drift` cents. Pure arithmetic on the tick count (`chip::math::sin`),
+/// so a render is the same on every machine.
+pub fn drift_cents(slot: usize, tick: u64, drift: u8) -> f64 {
+    if drift == 0 {
+        return 0.0;
+    }
+    let t = tick as f64 / chip::tables::FRAME_HZ_NTSC;
+    let h = (slot as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11;
+    let (p1, p2) = ((h & 0xFFFF) as f64 / 65536.0, ((h >> 16) & 0xFFFF) as f64 / 65536.0);
+    let tau = core::f64::consts::TAU;
+    let w = 0.6 * chip::math::sin(tau * (0.11 * t + p1)) + 0.4 * chip::math::sin(tau * (0.27 * t + p2));
+    drift as f64 * w
+}
+
+/// One studio track's live controls and meters, shared by the UI and audio
+/// threads (lock-free).
+#[derive(Debug)]
+pub struct TrackCtl {
+    /// Linear gain (f32 bits): the track's fader.
+    gain: AtomicU32,
+    /// Pan, −`PAN_MAX` … +`PAN_MAX` (Batch 4b: heard, `pan_gains`).
+    pan: AtomicI8,
+    /// Unison voices per note (1–4), their detune spread and drift (cents).
+    unison: AtomicU8,
+    detune: AtomicU8,
+    drift: AtomicU8,
+    /// The track's output peak bound since the UI last took it (f32 bits, in
+    /// the mix's units: 1.0 = 0 dBFS): the sum of its voices' peaks, after
+    /// its gain and pan. The header's clip mark lights above 1.0.
+    out_peak: AtomicU32,
+    /// Heard (mute/solo applied by the UI).
+    audible: AtomicBool,
+    /// Most voices the track uses (0 = the whole pool: unlimited).
+    cap: AtomicU16,
+    params: [AtomicI8; PARAMS],
+    /// Peak level since the UI last took it (f32 bits, max-merged).
+    level: AtomicU32,
+    /// Note-ons so far (wrapping): the strip light.
+    pub note_ons: AtomicU32,
+    /// Voices sounding after the last tick, and notes that found no free
+    /// voice and stole one (wrapping counters, for tests and the CPU meter).
+    pub sounding: AtomicU16,
+    pub steals: AtomicU32,
+}
+
+impl TrackCtl {
+    pub fn new(gain: f32, audible: bool, cap: u16, params: [i8; PARAMS]) -> Self {
+        Self {
+            gain: AtomicU32::new(gain.to_bits()),
+            pan: AtomicI8::new(0),
+            unison: AtomicU8::new(1),
+            detune: AtomicU8::new(0),
+            drift: AtomicU8::new(0),
+            out_peak: AtomicU32::new(0),
+            audible: AtomicBool::new(audible),
+            cap: AtomicU16::new(cap),
+            params: params.map(AtomicI8::new),
+            level: AtomicU32::new(0),
+            note_ons: AtomicU32::new(0),
+            sounding: AtomicU16::new(0),
+            steals: AtomicU32::new(0),
+        }
+    }
+
+    pub fn set_gain(&self, g: f32) {
+        self.gain.store(g.max(0.0).to_bits(), Ordering::Relaxed);
+    }
+    pub fn gain(&self) -> f32 {
+        f32::from_bits(self.gain.load(Ordering::Relaxed))
+    }
+    pub fn set_pan(&self, p: i8) {
+        self.pan.store(p.clamp(-PAN_MAX, PAN_MAX), Ordering::Relaxed);
+    }
+    pub fn pan(&self) -> i8 {
+        self.pan.load(Ordering::Relaxed)
+    }
+    /// Unison voices (1–4), detune (0–50 cents) and drift (0–10 cents).
+    pub fn set_unison(&self, n: u8, detune: u8, drift: u8) {
+        self.unison.store(n.clamp(1, UNISON_MAX), Ordering::Relaxed);
+        self.detune.store(detune.min(DETUNE_MAX), Ordering::Relaxed);
+        self.drift.store(drift.min(DRIFT_MAX), Ordering::Relaxed);
+    }
+    pub fn unison(&self) -> (u8, u8, u8) {
+        (self.unison.load(Ordering::Relaxed).clamp(1, UNISON_MAX), self.detune.load(Ordering::Relaxed), self.drift.load(Ordering::Relaxed))
+    }
+    fn merge_out_peak(&self, v: f32) {
+        self.out_peak.fetch_max(v.max(0.0).to_bits(), Ordering::Relaxed);
+    }
+    /// Takes (and clears) the output peak bound since the last call (1.0 =
+    /// 0 dBFS).
+    pub fn take_out_peak(&self) -> f32 {
+        f32::from_bits(self.out_peak.swap(0, Ordering::Relaxed))
+    }
+    pub fn set_audible(&self, on: bool) {
+        self.audible.store(on, Ordering::Relaxed);
+    }
+    pub fn audible(&self) -> bool {
+        self.audible.load(Ordering::Relaxed)
+    }
+    pub fn set_cap(&self, n: u16) {
+        self.cap.store(n, Ordering::Relaxed);
+    }
+    pub fn cap(&self) -> u16 {
+        self.cap.load(Ordering::Relaxed)
+    }
+    pub fn set_param(&self, id: ParamId, v: i8) {
+        self.params[id as usize].store(v, Ordering::Relaxed);
+    }
+    pub fn params(&self) -> [i8; PARAMS] {
+        std::array::from_fn(|i| self.params[i].load(Ordering::Relaxed))
+    }
+    fn merge_level(&self, v: f32) {
+        self.level.fetch_max(v.max(0.0).to_bits(), Ordering::Relaxed);
+    }
+    /// Takes (and clears) the peak since the last call.
+    pub fn take_level(&self) -> f32 {
+        f32::from_bits(self.level.swap(0, Ordering::Relaxed))
+    }
+}
+
+/// The studio bus's step buffers (Batch 4b §4): the centre (both channels),
+/// left only and right only. With no panned track only the centre ever gets
+/// a step, and the bus is the mono build's exactly.
+#[derive(Clone)]
+pub struct Steps {
+    // Boxed: a step buffer is ~33 KB, and three inline overflowed the main
+    // thread's stack where the engine is built.
+    pub c: Box<Blep>,
+    pub l: Box<Blep>,
+    pub r: Box<Blep>,
+    /// A side buffer has had a step (stereo output from now on).
+    pub side: bool,
+}
+
+impl Steps {
+    pub fn new(cpu_hz: f64, sample_rate: f64) -> Self {
+        Self { c: Box::new(Blep::new(cpu_hz, sample_rate)), l: Box::new(Blep::new(cpu_hz, sample_rate)), r: Box::new(Blep::new(cpu_hz, sample_rate)), side: false }
+    }
+}
+
+impl StepOut for Steps {
+    fn step(&mut self, cycle: u64, d: [i32; 3]) {
+        self.c.add(cycle, d[0]);
+        if !self.side && (d[1] != 0 || d[2] != 0) {
+            // The sides start now: until then they were never read, so they
+            // take the centre's timing (they hold nothing yet).
+            let c: &Blep = &self.c;
+            self.l.sync_timing(c);
+            self.r.sync_timing(c);
+        }
+        if d[1] != 0 {
+            self.l.add(cycle, d[1]);
+            self.side = true;
+        }
+        if d[2] != 0 {
+            self.r.add(cycle, d[2]);
+            self.side = true;
+        }
+    }
+}
+
+/// One voice of a pool and what the allocator gave it this tick.
+#[derive(Clone)]
+pub struct Slot {
+    pub voice: Voice,
+    want: Option<Note>,
+    /// Which unison voice of its note this is (0 … unison − 1).
+    uni: u8,
+    /// Keeps its sounding note this tick.
+    taken: bool,
+    /// Was given a new note this tick (can't be stolen again this tick).
+    given: bool,
+}
+
+#[derive(Clone)]
+pub struct StudioTrack {
+    /// The UI's track id: rack and song snapshot meet on it.
+    pub id: u32,
+    pub kind: VoiceKind,
+    pub ctl: Arc<TrackCtl>,
+    pub slots: Box<[Slot]>,
+    /// The gain the voices have now (ramps to `ctl.gain()` × the unison
+    /// trim).
+    gain_now: f32,
+    /// The channel gains `(l, r)` the voices have now (ramps to the pan's).
+    pan_now: (f64, f64),
+    /// Fresh voices (not carried over from an older rack) still need the
+    /// console's clock and samples.
+    fresh: bool,
+    /// Batch 5: the fader or pan is automated (the chunk's block ramp then
+    /// stays out of it), and the ramp in progress toward the automation's
+    /// value (four fixed steps after a frame tick).
+    automated: bool,
+    ramp: Option<AutoRamp>,
+    /// Batch 4: the track's audio effects (`None`: it plays into the shared
+    /// bus). Attached by `Mixdown::set_track_fx`; carried into a new rack
+    /// by the track's id.
+    pub(crate) fx: Option<Box<TrackFx>>,
+}
+
+/// A fader / pan ramp at fixed CPU cycles (Batch 5): steps `k = 1..=4` at
+/// `start + k * RAMP_CYCLES`, whatever the audio blocks are, so a render is
+/// the same with any buffer size.
+#[derive(Clone, Copy, Debug)]
+struct AutoRamp {
+    start: u64,
+    k: u64,
+    from: (f32, (f64, f64)),
+    to: (f32, (f64, f64)),
+}
+
+/// One step of an automation ramp: about 1 ms (a sixteenth of a frame), so a
+/// change at a frame tick is complete in about 4 ms.
+pub const RAMP_CYCLES: u64 = 1861;
+const RAMP_STEPS: u64 = 4;
+
+impl StudioTrack {
+    /// Runs the voices up to `target`, applying the ramp steps that fall
+    /// before it, each at its own cycle.
+    fn run_to(&mut self, target: u64, rom: &[u8; ROM_SIZE], blep: &mut Steps) {
+        while let Some(mut r) = self.ramp {
+            let ck = r.start + r.k * RAMP_CYCLES;
+            if ck > target {
+                break;
+            }
+            let last = r.k >= RAMP_STEPS;
+            let f = r.k as f64 / RAMP_STEPS as f64;
+            let g = if last { r.to.0 as f64 } else { r.from.0 as f64 + (r.to.0 as f64 - r.from.0 as f64) * f };
+            let (l, rr) = if last { r.to.1 } else { (r.from.1 .0 + (r.to.1 .0 - r.from.1 .0) * f, r.from.1 .1 + (r.to.1 .1 - r.from.1 .1) * f) };
+            for s in self.slots.iter_mut() {
+                s.voice.run(ck, rom, blep);
+                s.voice.set_gain(g, blep);
+                s.voice.set_pan(pan_split(l, rr), blep);
+            }
+            r.k += 1;
+            self.ramp = if last { None } else { Some(r) };
+        }
+        for s in self.slots.iter_mut() {
+            s.voice.run(target, rom, blep);
+        }
+    }
+}
+
+impl StudioTrack {
+    /// A track with `voices` silent voices (UI thread).
+    pub fn new(id: u32, kind: VoiceKind, ctl: Arc<TrackCtl>, voices: usize, samples: [SampleRef; SAMPLE_COUNT]) -> Self {
+        let g = Self::target_gain(&ctl);
+        let pan = pan_gains(ctl.pan());
+        let slots = (0..voices.max(1))
+            .map(|_| {
+                let mut voice = Voice::new(kind, samples, 0);
+                let _ = voice.set_gain_silently(g as f64);
+                let _ = voice.set_pan_silently(pan_split(pan.0, pan.1));
+                Slot { voice, want: None, uni: 0, taken: false, given: false }
+            })
+            .collect();
+        Self { id, kind, ctl, slots, gain_now: g, pan_now: pan, fresh: true, automated: false, ramp: None, fx: None }
+    }
+
+    /// The track's audio effects, if it has any.
+    pub fn fx(&self) -> Option<&TrackFx> {
+        self.fx.as_deref()
+    }
+
+    /// The notes its sounding voices hold (start, pitch): tests.
+    #[doc(hidden)]
+    pub fn slots_held(&self) -> impl Iterator<Item = (u32, u8)> + '_ {
+        self.slots.iter().filter(|s| !s.voice.free()).filter_map(|s| s.voice.held)
+    }
+
+    /// Silent voices (a fresh pool) take the gain and pan they play at:
+    /// unity and centred with effects (the fader and pan come after the
+    /// chain), else the track's.
+    fn reset_silent_voices(&mut self) {
+        let (g, p) = if self.fx.is_some() { (1.0, CENTRE) } else { (self.gain_now as f64, pan_split(self.pan_now.0, self.pan_now.1)) };
+        for s in self.slots.iter_mut() {
+            let _ = s.voice.set_gain_silently(g);
+            let _ = s.voice.set_pan_silently(p);
+        }
+    }
+
+    /// Moves every voice from `from` to `to` at its current cycle (audio
+    /// thread): its contribution leaves one buffer as one band-limited step
+    /// and enters the other as the opposite step at the same cycle, so the
+    /// sum is unchanged; in `to` it plays at `gain` and `pan`.
+    fn move_voices(&mut self, from: &mut Steps, to: &mut Steps, gain: f64, pan: [f64; 3]) {
+        for s in self.slots.iter_mut() {
+            s.voice.set_gain(0.0, from);
+            // Silent now: the pan moves nothing.
+            s.voice.set_pan(pan, to);
+            s.voice.set_gain(gain, to);
+        }
+    }
+
+    /// Attaches effects to a track playing into the shared bus `shared`
+    /// (audio thread, no allocation): its voices move into the effects' own
+    /// buffers at unity, and the fader and pan they had move after the
+    /// chain. Returns the effects it had (to free on the UI thread).
+    pub(crate) fn attach_fx(&mut self, mut new: Box<TrackFx>, shared: &mut Steps, console: &Blep, mode: FilterMode) -> Option<Box<TrackFx>> {
+        new.set_filter(mode);
+        match self.fx.take() {
+            Some(mut old) => {
+                // A new chain on a track that has one: the buffers (the
+                // voices' state), the filters and the fader's ramp stay; the
+                // devices that are still there keep their tails.
+                std::mem::swap(&mut new.steps, &mut old.steps);
+                std::mem::swap(&mut new.filter, &mut old.filter);
+                std::mem::swap(&mut new.filter_l, &mut old.filter_l);
+                std::mem::swap(&mut new.filter_r, &mut old.filter_r);
+                std::mem::swap(&mut new.post, &mut old.post);
+                new.synced = old.synced;
+                new.chain.adopt(&mut old.chain);
+                self.fx = Some(new);
+                Some(old)
+            }
+            None => {
+                new.sync(console);
+                self.ramp = None;
+                new.post.reset(Gains::of(self.gain_now, self.pan_now));
+                self.move_voices(shared, &mut new.steps, 1.0, CENTRE);
+                self.fx = Some(new);
+                None
+            }
+        }
+    }
+
+    /// Takes the effects off (audio thread): the voices move back into the
+    /// shared bus at the track's fader and pan. Returns the effects, whose
+    /// buffers still hold the voices' last steps (`Mixdown` drains them).
+    pub(crate) fn detach_fx(&mut self, shared: &mut Steps) -> Option<Box<TrackFx>> {
+        let mut old = self.fx.take()?;
+        let (g, p) = (self.gain_now as f64, pan_split(self.pan_now.0, self.pan_now.1));
+        self.move_voices(&mut old.steps, shared, g, p);
+        Some(old)
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// The voices' gain: the fader times the unison trim. Exactly the
+    /// fader's gain with one voice per note.
+    fn target_gain(ctl: &TrackCtl) -> f32 {
+        match ctl.unison().0 {
+            1 => ctl.gain(),
+            n => (ctl.gain() as f64 * unison_trim(n)) as f32,
+        }
+    }
+}
+
+/// Every studio track, in the UI's order (the song snapshot's `studio` lanes
+/// have the same order and ids).
+#[derive(Clone, Default)]
+pub struct Rack {
+    pub tracks: Vec<StudioTrack>,
+    /// The frame tick count (for "the oldest" when stealing).
+    ticks: u64,
+    /// RC4: the notes played live on the tracks that listen (monitoring).
+    pub live: crate::monitor::LiveNotes,
+    /// The newest live note's start at the last tick: only a newer one
+    /// steals a voice (one that lost its voice stays lost, as a song note).
+    live_seen: u32,
+}
+
+impl Rack {
+    pub fn new(tracks: Vec<StudioTrack>) -> Self {
+        Self { tracks, ticks: 0, live: Default::default(), live_seen: 0 }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+    }
+
+    /// Takes over `old`'s sounding state (audio thread, no allocation): a
+    /// track with the same id keeps its voices (swapped in whole when the pool
+    /// size is unchanged, else copied into the bigger pool); new voices start
+    /// on the console's clock `cycle` with the current DPCM samples.
+    pub fn adopt(&mut self, old: &mut Rack, cycle: u64, user: &[SampleRef; USER_SLOTS]) {
+        self.ticks = old.ticks;
+        self.live = old.live;
+        self.live_seen = old.live_seen;
+        for t in self.tracks.iter_mut() {
+            // Batch 4: the track's effects carry over by its id (a new rack
+            // never brings its own; `Mixdown::set_track_fx` attaches them).
+            if t.fx.is_none() {
+                if let Some(o) = old.tracks.iter_mut().find(|o| o.id == t.id) {
+                    t.fx = o.fx.take();
+                }
+            }
+            if let Some(o) = old.tracks.iter_mut().find(|o| o.id == t.id && o.kind == t.kind) {
+                if o.slots.len() == t.slots.len() {
+                    std::mem::swap(&mut o.slots, &mut t.slots);
+                } else {
+                    let n = o.slots.len().min(t.slots.len());
+                    t.slots[..n].clone_from_slice(&o.slots[..n]);
+                    for s in t.slots[n..].iter_mut() {
+                        s.voice.resync(cycle);
+                        s.voice.set_user_samples(*user);
+                    }
+                }
+                t.gain_now = o.gain_now;
+                t.pan_now = o.pan_now;
+                t.automated = o.automated;
+                t.ramp = o.ramp;
+                t.fresh = false;
+            }
+            if t.fresh {
+                for s in t.slots.iter_mut() {
+                    s.voice.resync(cycle);
+                    s.voice.set_user_samples(*user);
+                }
+                t.fresh = false;
+            }
+            if t.fx.is_some() {
+                t.reset_silent_voices();
+            }
+        }
+    }
+
+    /// The track with id `id`.
+    pub fn track_mut(&mut self, id: u32) -> Option<&mut StudioTrack> {
+        self.tracks.iter_mut().find(|t| t.id == id)
+    }
+
+    /// Renders every track's effects for the chunk ending at CPU cycle `end`
+    /// (`n` samples from absolute sample `start`) and sums them, in rack
+    /// order, into `l` and `r`. Returns whether any track has effects (else
+    /// `l` and `r` are untouched).
+    pub(crate) fn mix_fx(&mut self, n: usize, end: u64, start: u64, ticks_per_sample: f64, l: &mut [f32], r: &mut [f32]) -> bool {
+        let mut any = false;
+        for t in self.tracks.iter_mut() {
+            let Some(fx) = t.fx.as_deref_mut() else { continue };
+            let peak = fx.render(n, end, start, ticks_per_sample, true);
+            t.ctl.merge_out_peak(peak);
+            fx.sum_into(n, l, r, any);
+            any = true;
+        }
+        any
+    }
+
+    /// New imported DPCM samples (their bytes are already in the ROM).
+    pub fn set_user_samples(&mut self, user: &[SampleRef; USER_SLOTS]) {
+        for t in self.tracks.iter_mut() {
+            for s in t.slots.iter_mut() {
+                s.voice.set_user_samples(*user);
+            }
+        }
+    }
+
+    /// Runs every voice up to CPU cycle `cycle`.
+    pub fn run(&mut self, cycle: u64, rom: &[u8; ROM_SIZE], blep: &mut Steps) {
+        for t in self.tracks.iter_mut() {
+            for s in t.slots.iter_mut() {
+                s.voice.run(cycle, rom, blep);
+            }
+        }
+    }
+
+    /// One frame tick at `cycle`: every track's allocator, then its voices'
+    /// driver code. `lanes` are the snapshot's studio lanes (same order);
+    /// `wrapped`: set on the first tick after a loop wrap (`TickHook::tick`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick(&mut self, song: &Song, lanes: &[StudioLane], cycle: u64, prev: Option<f64>, pos: f64, wrapped: Option<f64>, playing: bool, rom: &[u8; ROM_SIZE], blep: &mut Steps) {
+        self.ticks += 1;
+        let tick = self.ticks;
+        let all_live = &self.live;
+        let live_seen = self.live_seen;
+        for (i, t) in self.tracks.iter_mut().enumerate() {
+            // A track with effects plays into its own buffers.
+            let mut fx = t.fx.take();
+            let (blep, mut chain): (&mut Steps, Option<(&mut Chain, &mut Post)>) = match fx.as_deref_mut() {
+                Some(TrackFx { steps, chain, post, .. }) => (steps, Some((chain, post))),
+                None => (&mut *blep, None),
+            };
+            t.run_to(cycle, rom, blep);
+            let lane = lanes.get(i).filter(|l| l.id == t.id);
+            let mut audible = t.ctl.audible();
+            let params = t.ctl.params();
+            // Batch 5: the track's automation at this frame tick.
+            let ch = t.kind.lane();
+            let envs = lane.map_or(&[][..], |l| &l.auto[..]);
+            let la = if envs.is_empty() { LaneAuto::default() } else { LaneAuto::eval(envs, &lane.unwrap().auto_points, ch, pos) };
+            let (mut g_auto, mut p_auto, mut uni_auto) = (None, None, [None; 3]);
+            if let Some((c, _)) = chain.as_mut() {
+                c.begin_tick();
+            }
+            for e in envs {
+                let pts = e.points(&lane.unwrap().auto_points);
+                let Some(v) = auto::eval(pts, pos) else { continue };
+                match e.target {
+                    AutoTarget::FxParam { .. } | AutoTarget::FxActive { .. } => {
+                        if let Some((c, _)) = chain.as_mut() {
+                            c.auto(cycle, e.target, v);
+                        }
+                    }
+                    AutoTarget::Gain => g_auto = Some(auto::db_to_gain(v)),
+                    AutoTarget::Pan => p_auto = Some(auto::quantise(v, -(PAN_MAX as i32), PAN_MAX as i32) as i8),
+                    AutoTarget::Active => audible &= auto::quantise(v, 0, 1) != 0,
+                    AutoTarget::Unison => uni_auto[0] = Some(auto::quantise(v, 1, UNISON_MAX as i32) as u8),
+                    AutoTarget::Detune => uni_auto[1] = Some(auto::quantise(v, 0, DETUNE_MAX as i32) as u8),
+                    AutoTarget::Drift => uni_auto[2] = Some(auto::quantise(v, 0, DRIFT_MAX as i32) as u8),
+                    _ => {}
+                }
+            }
+            if let Some((c, _)) = chain.as_mut() {
+                c.end_tick(cycle);
+            }
+            let cap = match t.ctl.cap() {
+                0 => t.slots.len(),
+                c => (c as usize).min(t.slots.len()),
+            };
+            let notes: &[Note] = match lane {
+                Some(l) if playing && audible => &l.notes,
+                _ => &[],
+            };
+            let max_len = lane.map_or(0, |l| l.max_len);
+            let inst = lane.map_or(NONE, |l| l.inst);
+            let (u0, d0, r0) = t.ctl.unison();
+            let (unison, detune, drift) = (uni_auto[0].unwrap_or(u0), uni_auto[1].unwrap_or(d0), uni_auto[2].unwrap_or(r0));
+            // The fader and pan: an envelope's value, ramped at fixed cycles.
+            if g_auto.is_some() || p_auto.is_some() || t.automated {
+                let g = g_auto.unwrap_or(t.ctl.gain());
+                let g = if unison <= 1 { g } else { (g as f64 * unison_trim(unison)) as f32 };
+                let p = pan_gains(p_auto.unwrap_or(t.ctl.pan()));
+                if (g, p) != (t.gain_now, t.pan_now) {
+                    match chain.as_mut() {
+                        // With effects the fader and pan ramp after the chain.
+                        Some((c, post)) => post.auto(cycle, Gains::of(g, p), c.sample_rate()),
+                        None => t.ramp = Some(AutoRamp { start: cycle, k: 1, from: (t.gain_now, t.pan_now), to: (g, p) }),
+                    }
+                    t.gain_now = g;
+                    t.pan_now = p;
+                }
+                t.automated = g_auto.is_some() || p_auto.is_some();
+            }
+            // RC4: the notes played live on this track, if it listens (a
+            // muted track stays silent, playing or stopped).
+            let live = if audible { all_live.of(t.id) } else { &[] };
+            allocate(&mut t.slots[..cap], notes, (live, live_seen), max_len, prev, pos, wrapped, &t.ctl, unison);
+            // Voices past the cap (lowered while sounding) are released.
+            for s in t.slots[cap..].iter_mut() {
+                s.want = None;
+            }
+            let mut sounding = 0u16;
+            for (k, s) in t.slots.iter_mut().enumerate() {
+                // Unison detune and drift (0.0 without them: the note's own
+                // period, as before).
+                let cents = unison_cents(s.uni, unison, detune) + drift_cents(k, tick, drift);
+                s.voice.set_detune(cents / 100.0);
+                if s.voice.driver.auto[ch] != la {
+                    s.voice.driver.auto[ch] = la;
+                }
+                // The note's clip instrument, else the track's.
+                let base = match s.want {
+                    Some(n) if n.inst != NONE => n.inst,
+                    _ => inst,
+                };
+                s.voice.tick(song, s.want, base, audible, &params, tick, rom, blep);
+                if !s.voice.free() {
+                    sounding += 1;
+                }
+            }
+            t.ctl.sounding.store(sounding, Ordering::Relaxed);
+            t.fx = fx;
+        }
+        if let Some(n) = self.live.newest() {
+            self.live_seen = self.live_seen.max(n.start);
+        }
+    }
+
+    /// The end of a rendered chunk: gains ramp (4 steps over the chunk), every
+    /// voice runs to `end`, meters are published.
+    pub fn chunk(&mut self, end: u64, rom: &[u8; ROM_SIZE], shared: &mut Steps) {
+        for t in self.tracks.iter_mut() {
+            // A track with effects plays into its own buffers.
+            let mut fx = t.fx.take();
+            let (blep, post): (&mut Steps, Option<&mut Post>) = match fx.as_deref_mut() {
+                Some(TrackFx { steps, post, .. }) => (steps, Some(post)),
+                None => (&mut *shared, None),
+            };
+            // An automation ramp (fixed cycles) first; an automated fader
+            // or pan has no block ramp.
+            if t.ramp.is_some() {
+                t.run_to(end, rom, blep);
+            }
+            let (target, pan) = if t.automated || t.ramp.is_some() { (t.gain_now, t.pan_now) } else { (StudioTrack::target_gain(&t.ctl), pan_gains(t.ctl.pan())) };
+            let mut ramp = target != t.gain_now || pan != t.pan_now;
+            if let (true, Some(post)) = (ramp, post) {
+                // With effects the voices stay at unity: the fader and pan
+                // ramp after the chain, over this chunk.
+                post.pending = Some(Gains::of(target, pan));
+                ramp = false;
+            }
+            let (g0, p0) = (t.gain_now as f64, t.pan_now);
+            let mut level = 0f32;
+            let mut bound = 0f64;
+            let mut ons = 0u32;
+            for s in t.slots.iter_mut() {
+                if ramp {
+                    let c0 = s.voice.cycle.min(end);
+                    for k in 1..=RAMP_STEPS {
+                        let ck = c0 + (end - c0) * k / RAMP_STEPS;
+                        s.voice.run(ck.saturating_sub(1).max(c0), rom, blep);
+                        let f = k as f64 / RAMP_STEPS as f64;
+                        let last = k == RAMP_STEPS;
+                        let g = if last { target as f64 } else { g0 + (target as f64 - g0) * f };
+                        let (l, r) = if last { pan } else { (p0.0 + (pan.0 - p0.0) * f, p0.1 + (pan.1 - p0.1) * f) };
+                        s.voice.set_gain(g, blep);
+                        s.voice.set_pan(pan_split(l, r), blep);
+                    }
+                }
+                s.voice.run(end, rom, blep);
+                bound += s.voice.peak_out();
+                level = level.max(s.voice.take_peak());
+                ons = ons.wrapping_add(s.voice.note_ons);
+            }
+            t.gain_now = target;
+            t.pan_now = pan;
+            t.ctl.merge_level(level);
+            // The louder channel's share of the bound (the voices' gain is in
+            // `peak_out`; the pan adds up to +3 dB on one side). With
+            // effects, the chain's output peak (`mix_fx`).
+            if fx.is_none() {
+                t.ctl.merge_out_peak((bound * pan.0.max(pan.1)) as f32);
+            }
+            t.ctl.note_ons.store(ons, Ordering::Relaxed);
+            t.fx = fx;
+        }
+    }
+}
+
+/// The allocator for one track at one frame tick. `slots` are the usable
+/// voices (the cap applied). A note sounds if it runs at `pos`, or started
+/// since `prev` (a note shorter than a frame still gets one frame, as on a
+/// locked track). Each voice keeps its note while that note sounds; every
+/// other sounding note takes a free voice, else steals the quietest. After a
+/// loop wrap (`wrapped`) the running notes are chased as after a seek: one
+/// that started before the loop start may steal too. One that ended between
+/// the loop start and `pos` gets its one frame, but only on a voice that no
+/// other note wants. RC4: `live` notes (played now, monitoring) sound while
+/// held; they keep their voices, and a new one takes a voice before any song
+/// note (it may steal), so the song never takes a played note's voice.
+#[allow(clippy::too_many_arguments)]
+fn allocate(slots: &mut [Slot], notes: &[Note], (live, live_seen): (&[Note], u32), max_len: u32, prev: Option<f64>, pos: f64, wrapped: Option<f64>, ctl: &TrackCtl, unison: u8) {
+    let unison = unison.clamp(1, UNISON_MAX);
+    for s in slots.iter_mut() {
+        s.taken = false;
+        s.given = false;
+    }
+    if slots.is_empty() {
+        return;
+    }
+    // Candidates: notes starting in [pos - max_len, pos].
+    let hi = notes.partition_point(|n| (n.start as f64) <= pos);
+    // Running notes start no earlier than `pos - max_len`; fresh ones after `prev`.
+    let lo_t = (pos - max_len as f64).min(prev.unwrap_or(pos));
+    let lo = notes[..hi].partition_point(|n| (n.start as f64) < lo_t);
+    let sounds = |n: &Note| pos < n.end as f64 || prev.is_some_and(|p| n.start as f64 > p);
+    // 1. Voices whose note still sounds keep it.
+    for s in slots.iter_mut() {
+        s.want = None;
+        if let Some((start, pitch)) = s.voice.held {
+            if s.voice.releasing() {
+                continue;
+            }
+            if let Some(n) = live.iter().find(|n| n.start == start && n.pitch == pitch) {
+                if s.uni < unison {
+                    s.want = Some(*n);
+                    s.taken = true;
+                }
+                continue;
+            }
+            let from = notes[lo..hi].partition_point(|n| n.start < start) + lo;
+            if let Some(n) = notes[from..hi].iter().take_while(|n| n.start == start).find(|n| n.pitch == pitch) {
+                // A unison voice the setting no longer has is released.
+                if sounds(n) && s.uni < unison {
+                    s.want = Some(*n);
+                    s.taken = true;
+                }
+            }
+        }
+    }
+    // 2. The other sounding notes, oldest first: each wants `unison` voices
+    // (copy k of its note; one voice per note without unison).
+    let steal_after = if wrapped.is_some() { None } else { prev };
+    for n in live {
+        for k in 0..unison {
+            give(slots, n, k, Some(live_seen as f64), ctl);
+        }
+    }
+    for n in notes[lo..hi].iter().filter(|n| sounds(n)) {
+        for k in 0..unison {
+            give(slots, n, k, steal_after, ctl);
+        }
+    }
+    // 3. After a wrap, the notes that ended since the loop start, last: no
+    // other note loses its voice to their one frame.
+    let Some(from) = wrapped else { return };
+    let lo = notes[..hi].partition_point(|n| (n.start as f64) < from - max_len as f64);
+    for n in notes[lo..hi].iter().filter(|n| !sounds(n) && from < n.end as f64) {
+        for k in 0..unison {
+            give_last(slots, n, k, ctl);
+        }
+    }
+}
+
+/// Gives unison voice `k` of note `n` a voice no other note wants this tick:
+/// a free one, else the quietest (release tails first), as `give` does.
+fn give_last(slots: &mut [Slot], n: &Note, k: u8, ctl: &TrackCtl) {
+    let unwanted = |s: &Slot| !s.taken && !s.given;
+    let free = slots.iter().position(|s| unwanted(s) && s.voice.free());
+    let pick = free.or_else(|| {
+        let others = slots.iter().enumerate().filter(|(_, s)| unwanted(s));
+        others.min_by_key(|(_, s)| (!s.voice.releasing(), s.voice.loudness(), s.voice.started_tick)).map(|(i, _)| i)
+    });
+    let Some(i) = pick else { return };
+    if free.is_none() {
+        ctl.steals.fetch_add(1, Ordering::Relaxed);
+    }
+    slots[i].want = Some(*n);
+    slots[i].uni = k;
+    slots[i].given = true;
+}
+
+/// Gives unison voice `k` of note `n` a voice unless one already has it: a
+/// free voice, else (for a note that started after `steal_after`; `None`: any
+/// note) the quietest one.
+fn give(slots: &mut [Slot], n: &Note, k: u8, steal_after: Option<f64>, ctl: &TrackCtl) {
+    if slots.iter().any(|s| (s.taken || s.given) && s.uni == k && s.want.is_some_and(|w| w.start == n.start && w.pitch == n.pitch)) {
+        return;
+    }
+    // A free voice, else the quietest one not given a note this tick:
+    // release tails first, then held notes; the oldest among equals.
+    let free = slots.iter().position(|s| !s.taken && !s.given && s.voice.free());
+    // Only a note that has just started steals: a note that lost its
+    // voice to a newer one stays lost (it would steal it back next tick).
+    let starting = steal_after.is_none_or(|p| n.start as f64 > p);
+    let pick = free.or_else(|| {
+        if !starting {
+            return None;
+        }
+        slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.given)
+            .min_by_key(|(_, s)| (s.taken, !s.voice.releasing(), s.voice.loudness(), s.voice.started_tick))
+            .map(|(i, _)| i)
+    });
+    let Some(i) = pick else { return };
+    if free.is_none() {
+        ctl.steals.fetch_add(1, Ordering::Relaxed);
+    }
+    // A stolen voice gets another note, so its driver retriggers.
+    slots[i].want = Some(*n);
+    slots[i].uni = k;
+    slots[i].taken = false;
+    slots[i].given = true;
+}
+
+/// The most notes of `notes` (sorted by start) sounding at once: the pool
+/// size the UI needs (before headroom).
+pub fn max_polyphony(notes: &[Note]) -> usize {
+    let mut ends: Vec<u32> = Vec::new();
+    let mut best = 0;
+    for n in notes {
+        ends.retain(|&e| e > n.start);
+        ends.push(n.end.max(n.start + 1));
+        best = best.max(ends.len());
+    }
+    best
+}
+
+/// The pool size for a track whose clips need `need` voices at once:
+/// headroom for release tails and edits (×1.5 + 4, at least 8), rounded up
+/// to a multiple of 8, never more than `cap` when one is set.
+pub fn pool_size(need: usize, cap: u16) -> usize {
+    let n = ((need * 3).div_ceil(2) + 4).max(8).div_ceil(8) * 8;
+    if cap > 0 {
+        n.min(cap as usize).max(1)
+    } else {
+        n
+    }
+}
+
+/// A centred voice's split (all centre).
+const CENTRE: [f64; 3] = [1.0, 0.0, 0.0];
+
+/// The fader times the pan law, per channel: what a track with effects
+/// multiplies its chain's output by.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Gains {
+    l: f32,
+    r: f32,
+}
+
+impl Gains {
+    const UNITY: Gains = Gains { l: 1.0, r: 1.0 };
+
+    pub(crate) fn of(g: f32, pan: (f64, f64)) -> Self {
+        Self { l: (g as f64 * pan.0) as f32, r: (g as f64 * pan.1) as f32 }
+    }
+
+    fn lerp(a: Gains, b: Gains, x: f32) -> Gains {
+        Gains { l: a.l + (b.l - a.l) * x, r: a.r + (b.r - a.r) * x }
+    }
+}
+
+/// Breakpoints the post-chain gains hold at once (a few frame ticks' worth).
+const POST_POINTS: usize = 32;
+
+/// A track's fader and pan after its chain: straight lines between
+/// breakpoints on the absolute sample clock. An envelope's change ramps
+/// over four automation steps' time (`RAMP_CYCLES`, about 4 ms) from its
+/// frame tick's sample; a change of the fader or pan by hand ramps over the
+/// next chunk (as the voices' gains do on a track without effects).
+#[derive(Clone)]
+pub(crate) struct Post {
+    /// The last breakpoint passed.
+    last: (u64, Gains),
+    pts: [(u64, Gains); POST_POINTS],
+    n: usize,
+    /// A change by hand, to ramp over the next render.
+    pub(crate) pending: Option<Gains>,
+}
+
+impl Post {
+    fn new() -> Self {
+        Self { last: (0, Gains::UNITY), pts: [(0, Gains::UNITY); POST_POINTS], n: 0, pending: None }
+    }
+
+    /// Holds `v` from now on, with nothing queued.
+    fn reset(&mut self, v: Gains) {
+        self.last = (0, v);
+        self.n = 0;
+        self.pending = None;
+    }
+
+    /// The gains at sample `s` (at or after the last breakpoint passed).
+    fn value_at(&self, s: u64) -> Gains {
+        let mut prev = self.last;
+        for &p in &self.pts[..self.n] {
+            if s < p.0 {
+                let x = (s - prev.0) as f32 / (p.0 - prev.0) as f32;
+                return Gains::lerp(prev.1, p.1, x);
+            }
+            prev = p;
+        }
+        prev.1
+    }
+
+    /// A ramp from the value at sample `from` to `v` at sample `to`.
+    fn ramp(&mut self, from: u64, to: u64, v: Gains) {
+        let tail = if self.n > 0 { self.pts[self.n - 1].0 } else { self.last.0 };
+        let from = from.max(tail);
+        let to = to.max(from + 1);
+        if self.n + 2 > POST_POINTS {
+            // Full (many envelope changes in one render call): this value
+            // holds from the last breakpoint on.
+            self.pts[self.n - 1].1 = v;
+            return;
+        }
+        let v0 = self.value_at(from);
+        self.pts[self.n] = (from, v0);
+        self.pts[self.n + 1] = (to, v);
+        self.n += 2;
+    }
+
+    /// An envelope's new value at the frame tick at `cycle`. A track without
+    /// effects steps its voices' gain four times, one `RAMP_CYCLES` apart
+    /// from the tick, heard the step kernel's delay later; this line runs
+    /// through the middle of each of those steps (from half a step to four
+    /// and a half), so it is never more than an eighth of the change away.
+    pub(crate) fn auto(&mut self, cycle: u64, v: Gains, rate: f64) {
+        let at = |c: u64| (c as f64 * rate / CPU_HZ_NTSC) as u64 + BLEP_DELAY as u64;
+        let half = RAMP_CYCLES / 2;
+        self.ramp(at(cycle + half), at(cycle + RAMP_STEPS * RAMP_CYCLES + half), v);
+    }
+
+    /// Multiplies `l` and `r` (absolute samples from `start`) by the gains.
+    fn apply(&mut self, start: u64, l: &mut [f32], r: &mut [f32]) {
+        let n = l.len();
+        if let Some(v) = self.pending.take() {
+            // As the voices' gains do on a track without effects: over the
+            // chunk, heard the step kernel's delay later.
+            let d = BLEP_DELAY as u64;
+            self.ramp((start + d).saturating_sub(1), start + d + n as u64 - 1, v);
+        }
+        if self.n == 0 {
+            let g = self.last.1;
+            if g != Gains::UNITY {
+                for v in l.iter_mut() {
+                    *v *= g.l;
+                }
+                for v in r.iter_mut() {
+                    *v *= g.r;
+                }
+            }
+            return;
+        }
+        for i in 0..n {
+            let s = start + i as u64;
+            while self.n > 0 && self.pts[0].0 <= s {
+                self.last = self.pts[0];
+                self.pts.copy_within(1..self.n, 0);
+                self.n -= 1;
+            }
+            let g = if self.n == 0 { self.last.1 } else { Gains::lerp(self.last.1, self.pts[0].1, (s - self.last.0) as f32 / (self.pts[0].0 - self.last.0) as f32) };
+            l[i] *= g.l;
+            r[i] *= g.r;
+        }
+    }
+}
+
+/// A studio track's audio effects (batch 4, the device chain): the track's
+/// own step buffers (its voices play into them, at unity and centred,
+/// instead of into the shared bus), their output filters (the bus's mode),
+/// the chain, and the track's fader and pan after the chain.
+///
+/// Built on the UI thread (`TrackFx::new`: every buffer is allocated here)
+/// and attached with `Command::TrackFx`; the old one goes back to the UI
+/// thread to be freed. Nothing in it allocates on the audio thread,
+/// including a sample-rate change.
+#[derive(Clone)]
+pub struct TrackFx {
+    pub chain: Chain,
+    steps: Steps,
+    filter: OutputFilter,
+    filter_l: OutputFilter,
+    filter_r: OutputFilter,
+    c: Box<[f32; MAX_FRAMES]>,
+    sl: Box<[f32; MAX_FRAMES]>,
+    sr: Box<[f32; MAX_FRAMES]>,
+    /// The track's output of the last render (after the chain, the fader
+    /// and the pan).
+    l: Box<[f32; MAX_FRAMES]>,
+    r: Box<[f32; MAX_FRAMES]>,
+    synced: bool,
+    post: Post,
+    /// Samples left to drain after it was taken off (`Mixdown`).
+    pub(crate) drain_left: usize,
+    /// While it waits for the rack with its track (`Mixdown`): the track's
+    /// id, and the next waiting effects. The list's links live in the boxes
+    /// the UI thread built, so any number can wait (one per track) without
+    /// a slot to allocate or to run out of on the audio thread.
+    pub(crate) waiting_for: u32,
+    pub(crate) waiting_next: Option<Box<TrackFx>>,
+}
+
+impl TrackFx {
+    /// A track's effects around `chain` (UI thread), at the chain's rate.
+    pub fn new(chain: Chain) -> Self {
+        let rate = chain.sample_rate();
+        let mode = FilterMode::default();
+        Self {
+            chain,
+            steps: Steps::new(CPU_HZ_NTSC, rate),
+            filter: OutputFilter::new(mode, rate),
+            filter_l: OutputFilter::new(mode, rate),
+            filter_r: OutputFilter::new(mode, rate),
+            c: Box::new([0.0; MAX_FRAMES]),
+            sl: Box::new([0.0; MAX_FRAMES]),
+            sr: Box::new([0.0; MAX_FRAMES]),
+            l: Box::new([0.0; MAX_FRAMES]),
+            r: Box::new([0.0; MAX_FRAMES]),
+            synced: false,
+            post: Post::new(),
+            drain_left: 0,
+            waiting_for: 0,
+            waiting_next: None,
+        }
+    }
+
+    /// Whether its voices' buffers follow the console's sample grid.
+    pub(crate) fn synced(&self) -> bool {
+        self.synced
+    }
+
+    /// Starts its buffers on the console's sample grid (`console`'s timing).
+    pub(crate) fn sync(&mut self, console: &Blep) {
+        self.steps.c.sync_timing(console);
+        self.steps.l.sync_timing(console);
+        self.steps.r.sync_timing(console);
+        self.synced = true;
+    }
+
+    /// The output filters' mode (the studio bus's).
+    pub(crate) fn set_filter(&mut self, mode: FilterMode) {
+        if mode != self.filter.mode {
+            let rate = self.chain.sample_rate();
+            self.filter = OutputFilter::new(mode, rate);
+            self.filter_l = OutputFilter::new(mode, rate);
+            self.filter_r = OutputFilter::new(mode, rate);
+        }
+    }
+
+    /// A new output rate (no allocation): the buffers restart empty (as the
+    /// shared bus does) and follow the console's grid at the next render.
+    pub(crate) fn set_sample_rate(&mut self, rate: f64) {
+        self.chain.set_sample_rate(rate);
+        for b in [&mut self.steps.c, &mut self.steps.l, &mut self.steps.r] {
+            b.restart(0);
+            b.sample_rate = rate;
+        }
+        let mode = self.filter.mode;
+        self.filter = OutputFilter::new(mode, rate);
+        self.filter_l = OutputFilter::new(mode, rate);
+        self.filter_r = OutputFilter::new(mode, rate);
+        self.synced = false;
+        let v = self.post.value_at(self.post.last.0);
+        self.post.reset(v);
+    }
+
+    /// Renders `n` samples (absolute index `start`, up to CPU cycle `end`)
+    /// into the track's output: its buffers, filtered, through the chain
+    /// (`with_chain`; a draining track skips it), times the fader and pan.
+    /// Returns the output's peak.
+    pub(crate) fn render(&mut self, n: usize, end: u64, start: u64, ticks_per_sample: f64, with_chain: bool) -> f32 {
+        let (c, l, r) = (&mut self.c[..n], &mut self.l[..n], &mut self.r[..n]);
+        self.steps.c.read(c, end);
+        if self.steps.side {
+            let (sl, sr) = (&mut self.sl[..n], &mut self.sr[..n]);
+            self.steps.l.read(sl, end);
+            self.steps.r.read(sr, end);
+            for i in 0..n {
+                let v = self.filter.process(c[i]);
+                l[i] = v + self.filter_l.process(sl[i]);
+                r[i] = v + self.filter_r.process(sr[i]);
+            }
+        } else {
+            for i in 0..n {
+                let v = self.filter.process(c[i]);
+                l[i] = v;
+                r[i] = v;
+            }
+        }
+        if with_chain {
+            self.chain.process(l, r, start, ticks_per_sample);
+        }
+        self.post.apply(start, l, r);
+        l.iter().chain(r.iter()).fold(0f32, |m, v| m.max(v.abs()))
+    }
+
+    /// Adds the last render's `n` samples into `l` and `r` (copies them if
+    /// `add` is false: the first track).
+    pub(crate) fn sum_into(&self, n: usize, l: &mut [f32], r: &mut [f32], add: bool) {
+        if add {
+            for (o, v) in l[..n].iter_mut().zip(&self.l[..n]) {
+                *o += *v;
+            }
+            for (o, v) in r[..n].iter_mut().zip(&self.r[..n]) {
+                *o += *v;
+            }
+        } else {
+            l[..n].copy_from_slice(&self.l[..n]);
+            r[..n].copy_from_slice(&self.r[..n]);
+        }
+    }
+}

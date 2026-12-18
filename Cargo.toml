@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = ["crates/chip", "crates/engine", "crates/ui", "crates/app"]
+
+[workspace.dependencies]
+vizia = "0.4.0"
+
+[profile.release]
+debug = false
+
+# Release + full debug info, for sampling profilers (samply / WPR).
+# Usage: cargo build --profile profiling -p app
+[profile.profiling]
+inherits = "release"
+debug = true
+
+# Vizia, from our fork: upstream tag 0.4.0 plus one commit of fixes and additions (rendering,
+# frame pacing, input, windows and desktop integration), branch `cartwave` on
+# https://github.com/jeffreyfrederick/vizia. Pinned to that exact commit. To work on a local
+# checkout, swap these for `path = "../vizia/..."` entries.
+[patch.crates-io]
+vizia = { git = "https://github.com/jeffreyfrederick/vizia", rev = "927feda53c9591fb5982ef33013221841f3e49fe" }
+vizia_core = { git = "https://github.com/jeffreyfrederick/vizia", rev = "927feda53c9591fb5982ef33013221841f3e49fe" }
+vizia_winit = { git = "https://github.com/jeffreyfrederick/vizia", rev = "927feda53c9591fb5982ef33013221841f3e49fe" }
+vizia_style = { git = "https://github.com/jeffreyfrederick/vizia", rev = "927feda53c9591fb5982ef33013221841f3e49fe" }
+vizia_reactive = { git = "https://github.com/jeffreyfrederick/vizia", rev = "927feda53c9591fb5982ef33013221841f3e49fe" }
+vizia_storage = { git = "https://github.com/jeffreyfrederick/vizia", rev = "927feda53c9591fb5982ef33013221841f3e49fe" }
+vizia_input = { git = "https://github.com/jeffreyfrederick/vizia", rev = "927feda53c9591fb5982ef33013221841f3e49fe" }
+vizia_window = { git = "https://github.com/jeffreyfrederick/vizia", rev = "927feda53c9591fb5982ef33013221841f3e49fe" }
+vizia_id = { git = "https://github.com/jeffreyfrederick/vizia", rev = "927feda53c9591fb5982ef33013221841f3e49fe" }
+
+# Debug and test builds: the audio crates optimised, so the debug test run isn't spent in unoptimised rendering (T37).
+# Debug assertions and overflow checks stay on. Release, the build that ships, is unchanged. `[profile.test.package.*]`
+# alone isn't enough: it reaches only the crates' own unit-test binaries, while the integration tests link the dev-profile
+# libraries.
+[profile.dev.package.chip]
+opt-level = 3
+
+[profile.dev.package.engine]
+opt-level = 3
+
+[profile.dev.package.ebur128]
+opt-level = 3

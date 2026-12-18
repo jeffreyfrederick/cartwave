@@ -1,0 +1,1578 @@
+/* Cartwave main stylesheet. Values mirror src/theme/tokens.rs, which holds
+   the palette sampled from the reference prototype (docs/design/reference.png).
+   Every layout distance is a multiple of 4 px; 1 px hairlines are the only
+   exception.
+   Hot-reload: in debug builds the file is loaded from disk; press F5. */
+
+:root {
+    --bg-0: #0A0A0A;
+    --bg-1: #141414;
+    --bg-2: #151515;
+    --bg-inset: #0C0C0C;
+    --line: #1A1A1A;
+    --stroke: #323232;
+    --text-hi: #E6E6E6;
+    --text-mid: #9A9A9A;
+    --text-lo: #808080;
+    /* Lime is for switched-on states only (VISUAL-SPEC.md §1); the
+       stylesheet has none. --accent is the neutral light grey. */
+    --accent: #E6E6E6;
+
+    background-color: var(--bg-0);
+    font-family: "Inter";
+    /* Text sizes are in px: the toolkit ignores a bare number, so every
+       `font-size: N;` this file had drew at the toolkit's 14 px (TS1, Run 21).
+       The owner's pick (d-2026-12-13-4, TS2): dialog titles and section
+       labels take the size they asked for; body text and buttons stay at
+       14px, with the size they asked for in a comment. */
+    font-size: 14px; /* asked 13 */
+    color: var(--text-hi);
+}
+
+label {
+    color: var(--text-hi);
+    background-color: transparent;
+}
+
+.muted { color: var(--text-lo); }
+
+/* ───────────── Shell ───────────── */
+
+.shell {
+    gap: 0px;
+    padding: 0px;
+}
+
+/* Top bar (Option D, docs/design/VISUAL-SPEC.md §2.2): 16 px side padding,
+   three groups spaced between. Its height and its padding above, below and
+   between the rows come from the spacing tokens, set in code (lib.rs
+   top_bar, tokens TOPBAR_*: AL1). Lit from a 1 px #323232 top line, falling
+   to black; the two rows read as one bar (no line between them). */
+.topbar {
+    layout-type: row;
+    alignment: center;
+    padding-left: 16px;
+    padding-right: 16px;
+    background-image: linear-gradient(to bottom, #191919, #0A0A0A);
+    shadow: 0px 1px 0px 0px #323232 inset;
+}
+
+/* The top bar's second row (Studio | NES spec §2, SN1): the spectrum, 12 px,
+   the switch, the top bar's padding under them (code, AL1), one hairline
+   (#1A1A1A) at the bottom (the mockup's kit.css .top2). */
+.topbar-row2 {
+    layout-type: row;
+    alignment: center;
+    gap: 12px;
+    padding-left: 16px;
+    padding-right: 16px;
+    background-color: #0A0A0A;
+    shadow: 0px -1px 0px 0px #1A1A1A inset;
+}
+
+.bar-group {
+    width: auto;
+    height: auto;
+    gap: 12px;
+    alignment: center;
+    layout-type: row;
+}
+
+.tap-stack {
+    width: auto;
+    height: auto;
+    gap: 8px;
+    layout-type: column;
+}
+
+.key-group {
+    width: auto;
+    height: auto;
+    gap: 8px;
+    layout-type: row;
+    /* CM1: the keys centre beside the Capture / Lock Envelopes column. */
+    alignment: center;
+}
+
+.bar-divider {
+    width: 1px;
+    height: 28px;
+    background-color: #323232;
+}
+
+.bar-spacer {
+    width: 1s;
+    height: 1px;
+}
+
+/* Floating notice under the transport (status, audio problems, recovery):
+   a capsule like the transport box, lifted off the canvas by a soft shadow. */
+.notice {
+    width: auto;
+    max-width: 720px;
+    height: auto;
+    min-height: 40px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+    padding-left: 16px;
+    padding-right: 16px;
+    gap: 8px;
+    layout-type: row;
+    alignment: center;
+    corner-radius: 8px;
+    background-color: #151515;
+    /* Notices get no stroke treatment (VISUAL-SPEC.md §1). */
+    border-width: 0px;
+    shadow: 0px 4px 16px 0px rgba(0, 0, 0, 0.6);
+}
+
+.notice-text {
+    font-size: 14px; /* asked 11 */
+    font-weight: 500;
+    color: var(--text-hi);
+    width: auto;
+    height: auto;
+    text-wrap: false;
+}
+
+.notice-text.long {
+    width: 640px;
+    text-wrap: true;
+}
+
+.hidden {
+    display: none;
+}
+
+.main {
+    layout-type: row;
+}
+
+.track-column {
+    width: 379px;
+    height: 1s;
+    background-color: var(--bg-0);
+}
+
+/* The TRACKS cell beside the ruler is drawn (arrangement::TracksCell). */
+.band-cell {
+    height: 28px;
+}
+
+.track-row {
+    layout-type: row;
+}
+
+.key {
+    width: 24px;
+    height: 24px;
+}
+
+/* The header column's right hairline (one line, no stacked borders). */
+.col-divider {
+    width: 1px;
+    height: 1s;
+    background-color: #1E1E1E;
+}
+
+/* ───────────── Panels (bottom inspector / piano roll) ─────────────
+   Edge to edge like the rest of the shell: a band under a hairline. */
+
+.panel {
+    background-image: linear-gradient(to bottom, #121212, #0A0A0A);
+    shadow: 0px 1px 0px 0px #1A1A1A inset;
+}
+
+.section-title {
+    font-size: 11px; /* a section label: the size asked (d-2026-12-13-4) */
+    font-weight: 600;
+    color: var(--text-mid);
+    height: auto;
+    width: auto;
+}
+
+.field-label {
+    font-size: 14px; /* asked 11 */
+    font-weight: 600;
+    color: var(--text-lo);
+    width: auto;
+    height: auto;
+}
+
+/* ───────────── Buttons ─────────────
+   Option D's second tier (VISUAL-SPEC.md §1): every stylesheet button
+   (dialogs, panels, the browser) is a plain 1 px hairline: no sheen, no
+   gradient stroke. The key material belongs to the view, transport, TAP
+   and M/S keys only. */
+
+.btn {
+    height: 24px;
+    width: auto;
+    min-width: 24px;
+    padding-left: 12px;
+    padding-right: 12px;
+    corner-radius: 4px;
+    alignment: center;
+    background-color: #151515;
+    border-width: 1px;
+    border-color: #323232;
+    transition: background-color 140ms ease-out, border-color 140ms ease-out, translate 90ms ease-out;
+    cursor: hand;
+}
+
+.btn:hover {
+    background-color: #1C1C1C;
+    border-color: #4A4A4A;
+}
+
+.btn:active {
+    background-color: #101010;
+    translate: 0px 1px;
+}
+
+/* ───────────── Export dialog (functional) ───────────── */
+
+/* The dialog spacing rule (the owner's, every dialog): 16 padding all
+   round; 16 between the parts (the title, the lines, the middle, the
+   buttons), so a footer has 16 over its line, 16 under it and 16 under the
+   buttons; rows 16 apart; a section heading 24 over and 8 under; help text
+   8 under its control, in the control's column. The layout engine
+   (morphorm 0.8) honours only a parent's gap and padding for ordinary
+   children: top, bottom, left and right place absolute views only, so
+   spacing here is gap, padding or a holder, never a child's margin. */
+
+/* One padding all round (16, the card padding): the title as far from the
+   top as the buttons from the bottom (AL1). */
+.export-dialog {
+    width: 720px;
+    height: auto;
+    padding-left: 16px;
+    padding-right: 16px;
+    padding-top: 16px;
+    padding-bottom: 16px;
+    gap: 16px;
+    corner-radius: 8px;
+    background-color: #141414;
+    border-width: 1px;
+    border-color: #323232;
+    shadow: 0px 8px 24px 0px rgba(0, 0, 0, 0.6);
+}
+
+.export-row {
+    height: auto;
+    gap: 12px;
+    alignment: left;
+}
+
+.export-label {
+    width: 96px;
+    font-size: 14px; /* asked 11 */
+    color: var(--text-lo);
+}
+
+.export-status {
+    width: 1s;
+    height: auto;
+    font-size: 14px; /* asked 11 */
+    color: var(--text-mid);
+    text-wrap: true;
+}
+
+/* A refused hardware target: the reason in words, in the brightest text. */
+.export-refused {
+    color: var(--text-hi);
+}
+
+/* ───────────── The simple export dialog (Studio | NES spec §6.2, SN7) ─────────────
+   The mockup's modal (docs/specs/studio-nes/kit.css .modal, .opt, .radio). */
+
+.export-title {
+    font-size: 16px; /* a title: the size asked (d-2026-12-13-4) */
+    font-weight: 700;
+    color: var(--text-hi);
+    height: auto;
+}
+
+.export-rule {
+    height: 1px;
+    width: 1s;
+    background-color: #232323;
+}
+
+.export-cards {
+    height: auto;
+    gap: 8px;
+}
+
+.export-card {
+    width: 1s;
+    height: auto;
+    gap: 12px;
+    padding: 12px;
+    corner-radius: 8px;
+    background-color: #111111;
+    border-width: 1px;
+    border-color: #2A2A2A;
+    cursor: hand;
+}
+
+.export-card:hover {
+    border-color: #4A4A4A;
+}
+
+.export-card.checked {
+    background-color: #1C1C1C;
+    border-color: #9A9A9A;
+}
+
+.export-card-row {
+    height: auto;
+    gap: 12px;
+}
+
+.export-radio {
+    width: 16px;
+    height: 16px;
+    corner-radius: 8px;
+    border-width: 1px;
+    border-color: #5A5A5A;
+    alignment: center;
+}
+
+.export-radio.on {
+    border-color: var(--text-hi);
+}
+
+.export-dot {
+    width: 8px;
+    height: 8px;
+    corner-radius: 4px;
+}
+
+.export-dot.on {
+    background-color: var(--text-hi);
+}
+
+.export-card-text {
+    width: 1s;
+    height: auto;
+    gap: 4px;
+}
+
+.export-card-name {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-hi);
+    height: auto;
+}
+
+.export-card-line {
+    font-size: 14px; /* asked 12 */
+    color: var(--text-mid);
+    text-wrap: true;
+    width: 1s;
+    height: auto;
+}
+
+.export-status-row {
+    height: auto;
+    gap: 8px;
+    child-top: 0px;
+}
+
+.export-status-text {
+    width: 1s;
+    height: auto;
+    gap: 2px;
+}
+
+.export-status-row .export-status {
+    font-size: 14px; /* asked 13 */
+}
+
+.export-head {
+    color: var(--text-hi);
+}
+
+.export-mark {
+    width: auto;
+    height: auto;
+    font-size: 14px; /* asked 13 */
+    font-weight: 700;
+}
+
+.export-ok {
+    color: var(--text-mid);
+}
+
+.export-label-long {
+    width: 1s;
+    height: auto;
+}
+
+.export-amber {
+    color: #F0A23A;
+}
+
+/* MORE OPTIONS: 24 under the status line (the body's 16 and this 8), its
+   rows 8 under it. */
+.export-more {
+    height: auto;
+    gap: 8px;
+    padding-top: 8px;
+}
+
+/* More options' controls, 16 apart. */
+.export-more-rows {
+    height: auto;
+    gap: 16px;
+}
+
+/* One control's lines (a row with no label under a labelled one, the
+   cartridge's note under Loop), 8 apart. */
+.export-control {
+    height: auto;
+    gap: 8px;
+}
+
+.export-items {
+    width: 1s;
+    height: auto;
+    gap: 4px;
+}
+
+/* A caption under its buttons, in their column: the label's 96 and the
+   row's 12. */
+.export-note {
+    padding-left: 108px;
+    width: 1s;
+}
+
+.export-buttons {
+    height: auto;
+    gap: 8px;
+}
+
+.btn:disabled {
+    opacity: 0.4;
+}
+
+.btn label {
+    font-size: 14px; /* asked 11 */
+    font-weight: 700;
+    color: var(--text-mid);
+}
+
+.btn.checked label {
+    color: var(--text-hi);
+}
+
+/* Checked: neutral, a brighter hairline over a faint wash. */
+.btn.checked {
+    background-color: #202020;
+    border-color: #9A9A9A;
+}
+
+/* Checked but paused (BA16: a hand scroll paused Follow, as Live greys its
+   Follow switch): the label drops back to the unchecked grey and the
+   hairline to the hover grey; the wash stays, so it reads "on, but not now".
+   Label #9A9A9A on #202020: 5.2:1. */
+.btn.checked.paused {
+    border-color: #4A4A4A;
+}
+
+.btn.checked.paused label {
+    color: var(--text-mid);
+}
+
+/* The default button (owner's answer 2026-12-06; BASICS DG-01, DG-09): one
+   per dialog, white with dark text; Enter presses it. Lime stays for lit
+   switches; this is the neutral light grey (--text-hi) the theme already uses
+   for its brightest text, so the one action a dialog expects stands out from
+   its choices (grey hairlines) and from a checked choice (a brighter
+   hairline). Contrast of the label: 15.9:1. */
+.btn.default {
+    background-color: #E6E6E6;
+    border-color: #E6E6E6;
+}
+
+.btn.default:hover {
+    background-color: #F2F2F2;
+    border-color: #F2F2F2;
+}
+
+.btn.default:active {
+    background-color: #CFCFCF;
+}
+
+.btn.default label {
+    color: #0A0A0A;
+}
+
+/* Keyboard focus (Tab, DG-04 / DG-11): a bright ring inside the button, so a
+   neighbour 4 px away never covers it; it shows only once the keyboard moved
+   the focus (:focus-visible), never after a click. On the white default
+   button the ring is dark. */
+.btn:focus-visible {
+    border-color: #E6E6E6;
+    shadow: 0px 0px 0px 1px rgba(230, 230, 230, 0.9) inset;
+}
+
+.btn.default:focus-visible {
+    border-color: #E6E6E6;
+    shadow: 0px 0px 0px 2px rgba(10, 10, 10, 0.9) inset;
+}
+
+/* ───────────── Inset text fields ─────────────
+   Textbox draws its shadows *before* its background in vizia 0.4, which hides
+   inset shadows. So the inset well is a `.field` container, and the textbox
+   inside it is transparent. Note: `inset` must be the LAST token. */
+
+.field {
+    height: 28px;
+    corner-radius: 4px;
+    border-width: 0px;
+    background-color: transparent;
+    background-image: linear-gradient(to bottom, #080808, #101010);
+    shadow: 1px 2px 4px 0px rgba(0, 0, 0, 0.90) inset,
+            0px 0px 0px 1px rgba(50, 50, 50, 0.55) inset,
+            0px 1px 0px 0px rgba(255, 255, 255, 0.05);
+    transition: shadow 160ms ease-out;
+}
+
+/* The focus ring is drawn inside the field (Batch 4b K2): outside it, the
+   browser's search field put the ring and its glow against the window edge
+   and the column divider, which clipped them (on macOS visibly). Inside, no
+   container can clip it and nothing moves. */
+.field:active, .field:focus-within {
+    shadow: 1px 2px 4px 0px rgba(0, 0, 0, 0.90) inset,
+            0px 0px 0px 1px rgba(230, 230, 230, 0.55) inset,
+            0px 0px 8px 0px rgba(230, 230, 230, 0.10) inset,
+            0px 1px 0px 0px rgba(255, 255, 255, 0.05);
+}
+
+.field textbox {
+    width: 1s;
+    height: 1s;
+    corner-radius: 4px;
+    border-width: 0px;
+    background-color: transparent;
+    padding-left: 8px;
+    padding-right: 8px;
+    font-size: 14px; /* asked 12 */
+    alignment: left;
+    color: var(--text-hi);
+    selection-color: rgba(255, 255, 255, 0.20);
+}
+
+.field textbox:placeholder-shown {
+    color: #808080;
+}
+
+/* Gently pulsing caret: vizia toggles `.caret` on its blink timer; we ease
+   between a bright and a faint caret instead of a hard on/off. */
+.field textbox:focus {
+    caret-color: rgba(230, 230, 230, 0.18);
+    transition: caret-color 450ms ease-in-out;
+}
+
+.field textbox:focus.caret {
+    caret-color: #E6E6E6;
+    transition: caret-color 450ms ease-in-out;
+}
+
+/* ───────────── Device inspector ───────────── */
+
+.device {
+    height: 356px;
+    padding: 12px;
+    gap: 12px;
+    layout-type: row;
+}
+
+/* The CLIP section's commands, stacked in its 200 px (the device's left). */
+.clip-actions {
+    layout-type: column;
+    height: auto;
+    gap: 8px;
+}
+
+/* Sections are boxes like the transport capsule: flat #151515 inside a
+   flat #323232 stroke. */
+.device-section {
+    layout-type: column;
+    gap: 8px;
+    padding: 12px;
+    corner-radius: 8px;
+    background-color: #151515;
+    border-width: 1px;
+    border-color: #323232;
+}
+
+.dial {
+    width: 84px;
+    height: 120px;
+    cursor: ns-resize;
+}
+
+/* ───────────── Piano roll ───────────── */
+
+.piano-panel {
+    height: 1s;
+    padding: 8px;
+    gap: 8px;
+    layout-type: column;
+}
+
+.piano-header {
+    height: 28px;
+    gap: 8px;
+    alignment: left;
+    layout-type: row;
+}
+
+/* The piano roll header's row read-out and key hint take what the buttons
+   leave: the read-out its text (up to 280), the hint the rest, truncated with
+   "…" (R13). The buttons never move. */
+/* As wide as its text, up to 280 px (the view sets the width from the text,
+   `scale_menu::readout_w`), and it gives way when the header runs out of
+   room: the key hint first (100 parts to 1), never the SCALE box
+   (d-2026-12-10-59). */
+.piano-readout {
+    width: 100s;
+    min-width: 0px;
+    max-width: 280px;
+    text-wrap: false;
+    text-overflow: ellipsis;
+}
+
+/* Phase C: the clip's title gives way after the key hint and before the
+   read-out (the header gained Loop and Repeat playback). */
+.piano-title {
+    width: 1s;
+    min-width: 40px;
+    text-wrap: false;
+    text-overflow: ellipsis;
+}
+
+/* The key hint gives way first, down to nothing, before the title shortens
+   (the owner, Phase C). */
+.piano-hint {
+    width: 0.01s;
+    min-width: 0px;
+    text-wrap: false;
+    text-overflow: ellipsis;
+    text-align: right;
+}
+
+.mono-info {
+    font-family: "JetBrains Mono";
+    /* In px: the toolkit ignores a bare font-size number, and the read-out drew at
+       the inherited 14 px while its slot (`scale_menu::readout_w`) is
+       measured at 11, so its end was cut off (PL1). */
+    font-size: 11px;
+    color: var(--text-hi);
+}
+
+/* ───────────── Browser sidebar (Ctrl+Alt+B) ───────────── */
+
+.browser {
+    height: 1s;
+    /* The board's browser: #0E0E0E (Presets + Browser batch). */
+    background-color: #0E0E0E;
+    gap: 0px;
+}
+
+/* The title row (the board): 40 px, "BROWSER" and the 24 px Preview key,
+   12 px in from both edges. */
+.browser-head {
+    height: 40px;
+    padding-left: 12px;
+    padding-right: 12px;
+    alignment: left;
+}
+
+.browser-title {
+    font-size: 11px; /* a section label: the size asked (d-2026-12-13-4) */
+    font-weight: 600;
+    color: #8A8A8A;
+    width: auto;
+    height: auto;
+}
+
+.browser-hint {
+    font-size: 14px; /* asked 9 */
+    color: #808080;
+    width: auto;
+    height: auto;
+}
+
+.browser-search {
+    width: 1s;
+    gap: 8px;
+    padding-left: 10px;
+    corner-radius: 6px;
+}
+
+.browser-search textbox {
+    width: 1s;
+}
+
+.preset-list {
+    cursor: default;
+}
+
+.browser-info {
+    font-size: 14px; /* asked 10 */
+    color: var(--text-lo);
+    width: 1s;
+    height: auto;
+    min-height: 64px;
+    padding-left: 12px;
+    padding-right: 12px;
+    padding-top: 8px;
+    shadow: 0px 1px 0px 0px #1A1A1A inset;
+}
+
+/* ───────────── Modal panels (Settings, Project Settings, About, shortcuts) ─────────────
+   In-app panels over a dimming backdrop (UX.md §2, FEASIBILITY.md §3). The
+   panel is the export dialog's box: #141414, a #323232 hairline, a soft
+   layered shadow. Every distance is on the 4 px grid. */
+
+modal-backdrop {
+    background-color: rgba(0, 0, 0, 0.55);
+}
+
+/* One padding all round (16), the title row as tall as its Close button
+   (24): the title bar's controls sit 16 from the top as the last row's sit
+   16 from the bottom (AL1). */
+.modal {
+    height: auto;
+    padding-left: 16px;
+    padding-right: 16px;
+    padding-top: 16px;
+    padding-bottom: 16px;
+    gap: 16px;
+    corner-radius: 8px;
+    background-color: #141414;
+    border-width: 1px;
+    border-color: #323232;
+    shadow: 0px 8px 24px 0px rgba(0, 0, 0, 0.6), 0px 1px 0px 0px rgba(153, 153, 153, 0.12) inset;
+}
+
+.modal-head {
+    height: 24px;
+    alignment: left;
+    gap: 8px;
+}
+
+.modal-tabs {
+    height: auto;
+    gap: 4px;
+}
+
+/* The dialog spacing rule (see .export-dialog): the title row stays put,
+   the middle scrolls, fitted to the window (dialog::Fit); its rows 16
+   apart. */
+.modal-scroll {
+    height: auto;
+}
+
+.modal-scroll.v-scroll > scrollbar.vertical > .thumb {
+    opacity: 0.6;
+}
+
+.modal-body {
+    width: 1s;
+    height: auto;
+    gap: 16px;
+}
+
+/* A control and its help text, 8 apart. */
+.modal-field {
+    height: auto;
+    gap: 8px;
+}
+
+/* A section: its heading 24 under the row above (the body's 16 and this
+   8) and 8 over its rows, the rows 16 apart. */
+.modal-section {
+    height: auto;
+    gap: 8px;
+    padding-top: 8px;
+}
+
+.modal-section-rows {
+    height: auto;
+    gap: 16px;
+}
+
+.modal-rule {
+    height: 1px;
+    width: 1s;
+    background-color: #232323;
+}
+
+.modal-row {
+    height: auto;
+    gap: 12px;
+    alignment: top-left;
+}
+
+.modal-label {
+    width: 160px;
+    height: 24px;
+    font-size: 14px; /* asked 11 */
+    color: var(--text-mid);
+    alignment: left;
+    text-wrap: true;
+}
+
+.modal-choices {
+    width: 1s;
+    height: auto;
+    gap: 4px;
+    layout-type: row;
+    wrap: wrap;
+    vertical-gap: 4px;
+}
+
+.modal-list {
+    width: auto;
+    height: auto;
+    gap: 4px;
+}
+
+/* A label too long for one line (Settings' automatic colours, d-2026-12-08-17):
+   wrapped over as many lines as it needs, its first line level with the
+   row's buttons. */
+.modal-label-wrap {
+    height: auto;
+    min-height: 24px;
+    padding-top: 5px;
+    padding-bottom: 5px;
+}
+
+.modal-note {
+    width: 1s;
+    height: auto;
+    font-size: 14px; /* asked 11 */
+    color: var(--text-lo);
+    text-wrap: true;
+    padding-left: 172px;
+}
+
+.modal-title {
+    width: 1s;
+    height: auto;
+    font-size: 13px; /* a title: the size asked (d-2026-12-13-4) */
+    font-weight: 600;
+    color: var(--text-hi);
+}
+
+.sheet {
+    width: 1s;
+    gap: 0px;
+}
+
+.sheet-group {
+    /* a section label (d-2026-12-13-4): the group heads take .field-label's
+       asked 11px, the size of the sheet's own title above them */
+    font-size: 11px;
+    padding-top: 24px;
+    padding-bottom: 8px;
+}
+
+.sheet-group.first {
+    padding-top: 0px;
+}
+
+.sheet-row {
+    height: 24px;
+    gap: 12px;
+    alignment: left;
+}
+
+.sheet-name {
+    width: 1s;
+    font-size: 14px; /* asked 11 */
+    color: var(--text-hi);
+}
+
+/* RC3: a note under a group (the Computer MIDI Keyboard's Shift rule), on
+   the names' edge. */
+.sheet-note {
+    width: 1s;
+    height: auto;
+    font-size: 14px;
+    color: var(--text-lo);
+    text-wrap: true;
+    padding-top: 4px;
+    padding-bottom: 4px;
+}
+
+.sheet-keys {
+    width: auto;
+    font-family: "JetBrains Mono";
+    font-size: 14px; /* asked 11 */
+    color: var(--text-mid);
+}
+
+/* ───────────── Batch 3 ───────────── */
+
+/* The in-place rename field (A13, T2). */
+rename-box {
+    corner-radius: 4px;
+    background-color: #0A0A0A;
+    border-width: 1px;
+    border-color: #9A9A9A;
+    shadow: 0px 4px 12px 0px rgba(0, 0, 0, 0.6);
+}
+
+.rename-field {
+    font-size: 14px; /* asked 12 */
+    color: var(--text-hi);
+    background-color: transparent;
+    border-width: 0px;
+    padding-left: 8px;
+    padding-right: 8px;
+    child-top: 1s;
+    child-bottom: 1s;
+}
+
+/* The inspector's clip name: a label (renamed in place, UX.md §4). */
+.clip-name {
+    font-size: 14px; /* asked 13 */
+    font-weight: 600;
+    color: var(--text-hi);
+    width: 1s;
+    height: 28px;
+    text-wrap: false;
+    text-overflow: ellipsis;
+}
+
+.clip-hint {
+    width: 1s;
+    text-wrap: true;
+}
+
+/* The instrument section's title row with its buttons (I3). */
+.inst-actions {
+    height: auto;
+    gap: 4px;
+    child-top: 1s;
+    child-bottom: 1s;
+}
+
+/* Settings ▸ MIDI (RC1): a port's light and what the port does. */
+.midi-port-light {
+    width: 16px;
+    height: 24px;
+}
+
+.midi-port-use {
+    width: auto;
+    height: 24px;
+    font-size: 14px;
+    color: var(--text-lo);
+    alignment: left;
+}
+
+/* ───────────── New project: what's it for? (Studio | NES spec §1, SN2) ─────────────
+   Screen 1's mockup (docs/specs/studio-nes/1-new-project.html, kit.css) in
+   the app's tokens: three choices on the left, the parts beside them, the
+   footer line and the buttons. Every distance on the 4 px grid. */
+
+.np-title {
+    width: 1s;
+    height: auto;
+    font-size: 16px; /* a title: the size asked (d-2026-12-13-4) */
+    font-weight: 700;
+    color: var(--text-hi);
+}
+
+/* The title and the subtitle, 8 apart (the dialog spacing rule). */
+.np-titles {
+    width: 1s;
+    height: auto;
+    gap: 8px;
+}
+
+.np-sub {
+    width: 1s;
+    height: auto;
+    font-size: 14px; /* asked 13 */
+    color: var(--text-mid);
+    text-wrap: true;
+}
+
+.np-body {
+    height: auto;
+    gap: 24px;
+    /* "Start with a style" 24 under the cards: the scrolling body's 8 and this 16. */
+    padding-bottom: 16px;
+}
+
+.np-choices {
+    height: auto;
+    gap: 8px;
+}
+
+/* A choice: a card with a radio; the selected one a brighter hairline. */
+.np-opt {
+    width: 1s;
+    height: auto;
+    padding-left: 12px;
+    padding-right: 12px;
+    padding-top: 12px;
+    padding-bottom: 12px;
+    corner-radius: 8px;
+    background-color: #111111;
+    border-width: 1px;
+    border-color: #2A2A2A;
+    alignment: top-left;
+    cursor: hand;
+}
+
+.np-opt:hover {
+    border-color: #4A4A4A;
+}
+
+.np-opt.sel {
+    background-color: #1C1C1C;
+    border-color: #9A9A9A;
+}
+
+.np-opt:focus-visible {
+    border-color: #E6E6E6;
+    shadow: 0px 0px 0px 1px rgba(230, 230, 230, 0.9) inset;
+}
+
+.np-opt-row {
+    width: 1s;
+    height: auto;
+    gap: 12px;
+    alignment: top-left;
+}
+
+.np-radio {
+    width: 16px;
+    height: 16px;
+    corner-radius: 8px;
+    border-width: 1px;
+    /* 3.8:1 on the card's #111111 (WCAG's 3:1 for a control's edge; was
+       #5A5A5A, 2.7:1: batch 8 spec §4.4, NP1). */
+    border-color: #707070;
+    background-color: transparent;
+}
+
+/* The selected radio: a light ring with a light dot (a 4 px ring of the panel inside). */
+.np-radio.on {
+    border-color: #E6E6E6;
+    background-color: #E6E6E6;
+    shadow: 0px 0px 0px 3px #1C1C1C inset;
+}
+
+.np-opt-text {
+    width: 1s;
+    height: auto;
+    gap: 4px;
+}
+
+/* The cards' words in px (the toolkit ignores a bare font-size number;
+   NP1 met it inside a button): one size per kind, the console cards' and the style cards' alike:
+   the title 14, its line 12 (PL1). */
+.np-opt-title {
+    width: 1s;
+    height: auto;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-hi);
+}
+
+.np-opt-says {
+    width: 1s;
+    height: auto;
+    font-size: 12px;
+    color: var(--text-mid);
+    text-wrap: true;
+}
+
+.np-parts {
+    width: 1s;
+    height: auto;
+    gap: 8px;
+}
+
+.np-head {
+    height: auto;
+    font-size: 10px; /* a section label: the size asked (d-2026-12-13-4) */
+    font-weight: 600;
+    color: var(--text-lo);
+}
+
+.np-part-row {
+    height: 20px;
+    gap: 12px;
+    alignment: left;
+}
+
+.np-swatch {
+    width: 16px;
+    height: 16px;
+    corner-radius: 4px;
+}
+
+.np-part {
+    width: 72px;
+    font-size: 14px; /* asked 13 */
+    font-weight: 600;
+    color: var(--text-hi);
+}
+
+/* 88 px: "Extra pulse 1" on one line (the mockup's 64 fits only the NES's
+   voices). */
+.np-voice {
+    width: 88px;
+    font-size: 14px; /* asked 12 */
+    color: var(--text-mid);
+    text-wrap: false;
+}
+
+/* What a part starts with in the selected style (batch 8 spec §1, NP1);
+   Melody's ("yours to write") bright. The parts column: 16, 72, 88, the rest,
+   12 px apart (screen 1's mockup). */
+.np-starts {
+    width: 1s;
+    font-size: 14px; /* asked 12 */
+    color: var(--text-mid);
+}
+
+.np-starts.hi {
+    color: var(--text-hi);
+}
+
+.np-small {
+    width: 1s;
+    height: auto;
+    font-size: 14px; /* asked 12 */
+    color: var(--text-mid);
+    text-wrap: true;
+}
+
+/* "Start with a style" (batch 8 spec §1, NP1): six cards of 152 x 64, 8 px
+   apart, under the console choice; the line under them names the selected
+   one. The cards are the console cards' (.np-opt), one row high. */
+np-arrows {
+    width: 1s;
+    height: auto;
+}
+
+.np-styles {
+    width: 1s;
+    height: auto;
+    gap: 8px;
+}
+
+/* The scrolling part (d-2026-12-10-62 (3)) and its content, spaced as the
+   panel is. */
+.np-scroll {
+    height: auto;
+}
+
+/* Its scrollbar shows (as the export dialog's, d-57), not on hover only. */
+.np-scroll.v-scroll > scrollbar.vertical > .thumb {
+    opacity: 0.6;
+}
+
+.np-scroll-body {
+    height: auto;
+    gap: 8px;
+}
+
+/* The style cards' widths are set in code: they fill the content width,
+   8 px apart (d-2026-12-10-62 (1); `card_widths`). */
+
+.np-opt.np-style {
+    height: 64px;
+}
+
+/* The mockup's 8 px between the radio and the words: the card's words get
+   102 px. */
+.np-style .np-opt-row {
+    gap: 8px;
+}
+
+.np-style-says {
+    width: auto;
+    height: auto;
+    /* In px: a bare number here was drawn at the button's size (113 px for
+       "Steady · 128 BPM", into the card's border); at 12 px it is about
+       97 px of the card's 102 (measured, NP1). */
+    font-size: 12px;
+    color: var(--text-mid);
+    text-wrap: false;
+}
+
+.np-style-line {
+    height: auto;
+    gap: 4px;
+}
+
+.np-style-name {
+    width: auto;
+    height: auto;
+    font-size: 14px; /* asked 12 */
+    color: var(--text-hi);
+}
+
+.np-buttons {
+    height: auto;
+    gap: 8px;
+    alignment: left;
+}
+
+/* The screen's buttons: the mockup's 28 px. */
+.btn.np-btn {
+    height: 28px;
+}
+
+/* Project Settings: the console, read-only (spec §0.3). */
+.np-console {
+    height: 24px;
+    color: var(--text-hi);
+}
+
+/* Batch 4a: a channel-budget type over its real channels (the record red, lightened to 4.5:1+). */
+.budget-over {
+    color: #F07075;
+}
+
+/* ───────────── The restore offer at launch (BA22) ───────────── */
+
+/* The question boxes (the restore offer, the save question): the dialog
+   spacing rule's small form, no line, 16 over the buttons and 16 under. */
+.restore-dialog {
+    width: 440px;
+    gap: 16px;
+}
+
+.restore-text {
+    width: 1s;
+    height: auto;
+    font-size: 14px; /* asked 13 */
+    color: var(--text-hi);
+    text-wrap: true;
+}
+
+.restore-buttons {
+    width: 1s;
+    alignment: right;
+}
+
+/* ───────────── The MIDI import's voice table (SN3, screen 6) ───────────── */
+
+/* The dialog spacing rule: the parts 16 apart, 16 over the buttons and 16
+   under them, no line; the title and the summary 8 apart; the table's rows
+   keep their 12 (a list, as the fix list). */
+.voice-dialog {
+    width: 720px;
+    gap: 16px;
+}
+
+.voice-titles {
+    width: 1s;
+    height: auto;
+    gap: 8px;
+}
+
+.voice-table {
+    width: 1s;
+    height: auto;
+    gap: 12px;
+}
+
+/* The rows under the heads: they scroll, fitted to the window. */
+.voice-rows {
+    width: 1s;
+    height: auto;
+    gap: 12px;
+}
+
+.voice-title {
+    width: 1s;
+    height: auto;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-hi);
+    text-overflow: ellipsis;
+}
+
+.voice-sub {
+    width: 1s;
+    height: auto;
+    font-size: 14px; /* asked 12 */
+    color: var(--text-mid);
+    text-wrap: true;
+}
+
+.voice-row {
+    height: 28px;
+    gap: 16px;
+    alignment: left;
+}
+
+.voice-row label {
+    height: auto;
+    font-size: 14px; /* asked 13 */
+    color: var(--text-hi);
+    font-variant-numeric: tabular-nums;
+}
+
+.voice-row .section-title {
+    font-size: 11px; /* a section label: the size asked (d-2026-12-13-4) */
+    color: var(--text-mid);
+}
+
+.voice-name {
+    width: 200px;
+    text-overflow: ellipsis;
+}
+
+.voice-strong {
+    font-weight: 600;
+}
+
+.voice-notes {
+    width: 64px;
+}
+
+.voice-role {
+    width: 120px;
+}
+
+.voice-cell {
+    width: 256px;
+}
+
+.btn.voice-menu {
+    height: 28px;
+}
+
+.voice-menu-face {
+    width: 1s;
+    height: 1s;
+    alignment: left;
+    gap: 8px;
+}
+
+.voice-menu-face .voice-amber {
+    width: 1s;
+    font-size: 14px; /* asked 12 */
+    font-weight: 600;
+    color: #F0A23A;
+}
+
+.voice-menu-face .voice-caret {
+    width: auto;
+    font-size: 14px; /* asked 12 */
+    color: var(--text-mid);
+}
+
+/* ───────────── Checker report panel (T58) ───────────── */
+
+.report-dialog {
+    width: 820px;
+}
+
+/* THE NES FILE IN DETAIL: 24 under the rows (the body's 4 and this 20),
+   8 over its lines; the lines 4 apart, as the rows. */
+.report-section {
+    height: auto;
+    gap: 8px;
+    padding-top: 20px;
+}
+
+.report-lines {
+    height: auto;
+    gap: 4px;
+}
+
+.report-row {
+    height: auto;
+    gap: 10px;
+    alignment: left;
+    padding-top: 4px;
+    padding-bottom: 4px;
+    child-top: 1s;
+    child-bottom: 1s;
+}
+
+.report-rule {
+    width: 44px;
+    font-size: 14px; /* asked 11 */
+    font-weight: 600;
+    color: var(--text-lo);
+}
+
+.report-rule.report-mark {
+    color: #F0A23A;
+}
+
+.report-where {
+    font-size: 14px; /* asked 11 */
+    font-weight: 600;
+    color: var(--text-hi);
+    height: auto;
+}
+
+.report-msg {
+    font-size: 14px; /* asked 11 */
+    color: var(--text-mid);
+    text-wrap: true;
+    height: auto;
+    width: 1s;
+}
+
+.report-info .report-where {
+    color: var(--text-mid);
+}
+
+/* The fix list (Studio | NES spec §4, SN4): 640 px at the right, under the
+   top bar, over the lanes; nothing behind it is dimmed. */
+/* The banner (Studio | NES spec §2, SN4 job 2): NES side only, when something
+   differs, in row 2's spectrum box (MS12): the well's corner radius
+   (RADIUS_KEY_BIG), an amber-dark fill and border. */
+.nes-banner {
+    width: 1s;
+    gap: 12px;
+    padding-left: 16px;
+    padding-right: 8px;
+    alignment: left;
+    background-color: #17130A;
+    border-width: 1px;
+    border-color: #3A2E14;
+    corner-radius: 8px;
+}
+
+.nes-banner-text {
+    font-size: 14px; /* asked 13 */
+    color: var(--text-hi);
+}
+
+.nes-banner-count {
+    font-size: 14px; /* asked 13 */
+    color: #9A9A9A;
+}
+
+modal-backdrop.fix-backdrop {
+    background-color: transparent;
+}
+
+.fix-panel {
+    padding-left: 16px;
+    padding-right: 16px;
+    padding-top: 16px;
+    padding-bottom: 16px;
+    gap: 8px;
+    background-color: #141414;
+    border-width: 1px;
+    border-color: #323232;
+    shadow: -8px 0px 24px 0px rgba(0, 0, 0, 0.5);
+}
+
+.fix-title {
+    font-size: 16px; /* a title: the size asked (d-2026-12-13-4) */
+    font-weight: 600;
+    color: var(--text-hi);
+    height: auto;
+}
+
+.fix-sub {
+    font-size: 14px; /* asked 12 */
+    color: #9A9A9A;
+    text-wrap: true;
+    width: 1s;
+    height: auto;
+}
+
+.fix-row {
+    height: auto;
+    gap: 8px;
+    padding-top: 12px;
+    padding-bottom: 12px;
+    border-bottom-width: 1px;
+    border-color: #2A2A2A;
+}
+
+.fix-head {
+    height: auto;
+    gap: 8px;
+}
+
+.fix-part {
+    font-size: 14px; /* asked 12 */
+    font-weight: 600;
+    color: #F0A23A;
+}
+
+.fix-where {
+    font-size: 14px; /* asked 12 */
+    color: var(--text-mid);
+}
+
+.fix-why {
+    font-size: 14px; /* asked 12 */
+    color: #9A9A9A;
+}
+
+.fix-says {
+    font-size: 14px; /* asked 12 */
+    color: var(--text-hi);
+    text-wrap: true;
+    width: 1s;
+    height: auto;
+}
+
+.fix-opts {
+    height: auto;
+    gap: 4px;
+}
+
+.fix-opt {
+    height: 24px;
+    width: 1s;
+    alignment: left;
+    padding-left: 0px;
+    background-color: transparent;
+    border-width: 0px;
+}
+
+.fix-opt-row {
+    gap: 8px;
+    width: auto;
+    height: 24px;
+    child-top: 1s;
+    child-bottom: 1s;
+}
+
+.fix-opt-text {
+    font-size: 14px; /* asked 12 */
+    color: var(--text-hi);
+}
+
+.fix-keys {
+    height: auto;
+    gap: 8px;
+}
+
+.fix-foot {
+    height: auto;
+    gap: 8px;
+}
+
+/* EE2 (the owner, d-2026-12-10-57): the export dialog's body shows that it
+   scrolls when the window is too short (the default thumb shows on hover only). */
+.export-scroll.v-scroll > scrollbar.vertical > .thumb {
+    opacity: 0.6;
+}

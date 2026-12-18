@@ -1,0 +1,10 @@
+[package]
+name = "chip"
+version = "1.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["Jeffrey Scott Frederick"]
+homepage = "https://github.com/jeffreyfrederick/cartwave"
+description = "Clean-room NES 2A03 APU + VRC6 expansion audio emulator, band-limited synthesis and a frame-tick sound driver. no_std, no allocation."
+
+[dependencies]

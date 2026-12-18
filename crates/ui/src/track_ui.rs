@@ -1,0 +1,420 @@
+//! Track commands in the app: Insert, Duplicate,
+//! Delete, reorder and the channel menu (phase A spec §2). Each is one undo
+//! step.
+
+use chip::voice::VoiceKind;
+use vizia::prelude::*;
+
+use crate::ids::{Chan, TrackIx};
+use crate::state::{MenuAction, MenuItem};
+use crate::warn::WarnKind;
+use crate::{tracks, AppState};
+
+impl AppState {
+    /// The track index commands act on: the first selected track, else the
+    /// selected clip's, else the insert marker's.
+    pub(crate) fn current_track(&self) -> usize {
+        self.s.arrangement.with_untracked(|a| {
+            a.track_sel.first().copied().or_else(|| a.first_selected().map(|c| c.lane)).unwrap_or(a.insert.1).min(a.lanes.len().saturating_sub(1))
+        })
+    }
+
+    /// Insert Track: a new track of `kind` (default: the current track's
+    /// type) below the current track, on the first free channel of its type
+    /// under the target (spec §2; none free: a studio track); it becomes the
+    /// selected track. On a voice it gets that voice's role; a studio track
+    /// has no role (the owner, d-2026-12-08-14). Either way it is named by
+    /// a role and has that role's colour (a Studio only part by the role its
+    /// type suggests; MS10, d-2026-12-10-12).
+    pub(crate) fn insert_track(&mut self, kind: Option<VoiceKind>) {
+        let cur = self.current_track();
+        let kind = kind.unwrap_or_else(|| self.s.arrangement.with_untracked(|a| a.lanes.get(cur).map_or(VoiceKind::Pulse, |l| l.voice)));
+        let empty = self.s.arrangement.with_untracked(|a| a.lanes.is_empty());
+        let at = if empty { 0 } else { cur + 1 };
+        let color = self.new_track_color_at(at);
+        let mut i = 0;
+        let target = self.s.target.get_untracked();
+        self.s.arrangement.update(|a| {
+            i = a.insert_track_on(target, at, kind, color);
+            let chan = a.lanes[i].channel;
+            if let Some(c) = chan {
+                a.lanes[i].role = Some(crate::voices::role_of_voice(c));
+            }
+            // The colour of the role it is named by (MS10, d-2026-12-10-12):
+            // a Studio only part too, named by the role its type suggests.
+            if let Some(rc) = crate::voices::role_of_part(chan, kind).colour() {
+                a.lanes[i].color = rc;
+            }
+            a.track_sel = vec![i];
+            a.selection.clear();
+            a.insert.1 = i;
+        });
+        self.s.lane_sel.set(i);
+        self.s.dials.set(self.dial_values(TrackIx(i)));
+        self.commit();
+        let (name, chan) = self.s.arrangement.with_untracked(|a| (a.lanes[i].name.clone(), a.lanes[i].channel));
+        match chan {
+            Some(c) => self.set_status(format!("Inserted \"{name}\": it plays on {}.", tracks::channel_name(c))),
+            None => self.set_status(format!("Inserted \"{name}\": it plays in Studio only.")),
+        }
+        if crate::dev::enabled() {
+            eprintln!("dev: insert track {i} {kind:?} {name}");
+        }
+    }
+
+    /// The tracks Duplicate / Delete Track act on: the selected tracks, else
+    /// the current one.
+    fn target_tracks(&self) -> Vec<usize> {
+        let mut v = self.s.arrangement.with_untracked(|a| a.track_sel.clone());
+        if v.is_empty() {
+            v.push(self.current_track());
+        }
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    pub(crate) fn duplicate_tracks(&mut self, only: Option<usize>) {
+        let targets = only.map_or_else(|| self.target_tracks(), |t| vec![t]);
+        let mut new = Vec::new();
+        self.s.arrangement.update(|a| {
+            // From the bottom up, so the indices above stay valid.
+            for &t in targets.iter().rev() {
+                if let Some(i) = a.duplicate_track(t) {
+                    new.push(i);
+                }
+            }
+            // The copies, in their final positions.
+            let n = new.len();
+            a.track_sel = new.iter().enumerate().map(|(k, &i)| i + (n - 1 - k)).collect();
+            a.selection.clear();
+        });
+        self.commit();
+        self.set_status(format!("Duplicated {} part(s); a copy of a part on a voice plays in Studio only.", targets.len()));
+    }
+
+    pub(crate) fn delete_tracks(&mut self, only: Option<usize>) {
+        let targets = only.map_or_else(|| self.target_tracks(), |t| vec![t]);
+        let n = self.s.arrangement.with_untracked(|a| a.lanes.len());
+        if targets.len() >= n {
+            return self.set_status("A project keeps at least one track.".into());
+        }
+        let ids: Vec<u32> = self.s.arrangement.with_untracked(|a| targets.iter().filter_map(|&t| a.lanes.get(t).map(|l| l.id)).collect());
+        self.s.arrangement.update(|a| {
+            for &t in targets.iter().rev() {
+                a.delete_track(t);
+            }
+            let clips = a.clips.clone();
+            a.instruments.prune(&clips);
+        });
+        self.s.mute.update(|m| ids.iter().for_each(|id| m.set(*id, false)));
+        self.s.solo.update(|m| ids.iter().for_each(|id| m.set(*id, false)));
+        let lane = self.s.lane_sel.get_untracked().min(n - 1 - targets.len());
+        self.s.lane_sel.set(lane);
+        self.s.dials.set(self.dial_values(TrackIx(lane)));
+        if self.s.piano.with_untracked(|p| p.clip).is_some_and(|c| self.s.arrangement.with_untracked(|a| a.clip(c).is_none())) {
+            self.close_piano();
+        }
+        self.commit();
+        self.set_status(format!("Deleted {} track(s).", targets.len()));
+    }
+
+    /// A track's Arm key (RC5; the reference manual §19.2, §5.1 of Mixing):
+    /// a click arms this track and disarms the others; Ctrl / Cmd-click
+    /// (`add`) arms or disarms it alone; with several tracks selected, a
+    /// click on one of theirs arms (or disarms) them all. Arming selects
+    /// the track. Not undoable and not saved (spec §3.7). A take in
+    /// progress keeps the tracks it began with.
+    pub(crate) fn toggle_arm(&mut self, lane: usize, add: bool) {
+        let (ids, sel) = self.s.arrangement.with_untracked(|a| {
+            let sel = a.track_sel.clone();
+            let ids: Vec<u32> = if sel.len() > 1 && sel.contains(&lane) { sel.iter().filter_map(|&t| a.lanes.get(t).map(|l| l.id)).collect() } else { a.lanes.get(lane).map(|l| l.id).into_iter().collect() };
+            (ids, sel)
+        });
+        let Some(me) = self.s.arrangement.with_untracked(|a| a.lanes.get(lane).map(|l| l.id)) else { return };
+        let on = !self.s.arm.with_untracked(|m| m.contains(me));
+        self.s.arm.update(|m| {
+            if !add && on {
+                *m = tracks::TrackSet::default();
+            }
+            for id in &ids {
+                m.set(*id, on);
+            }
+        });
+        if on && !sel.contains(&lane) {
+            self.select_track(lane, crate::edit::TrackPick::Only);
+        }
+        // A held key of the Computer MIDI Keyboard now plays the armed track.
+        self.keys_play();
+        if crate::dev::enabled() {
+            eprintln!("dev: arm track {lane} {on} -> {:?}", self.armed_lanes());
+        }
+    }
+
+    /// A header dragged from `from` to `to` (T4, R88).
+    pub(crate) fn move_track(&mut self, from: usize, to: usize) {
+        let mut moved = false;
+        self.s.arrangement.update(|a| moved = a.move_track(from, to));
+        if moved {
+            self.s.lane_sel.set(to);
+            self.s.dials.set(self.dial_values(TrackIx(to)));
+            self.commit();
+            if crate::dev::enabled() {
+                eprintln!("dev: move track {from} -> {to}");
+            }
+        }
+    }
+
+    /// The track header's channel menu (phase A spec §2): the target's
+    /// channels of the track's type (P1, P2, …), then *Studio*. A channel
+    /// another track has is disabled and names it.
+    pub(crate) fn channel_menu_items(&self, lane: usize) -> Vec<MenuItem> {
+        let target = self.s.target.get_untracked();
+        self.s.arrangement.with_untracked(|a| {
+            let Some(t) = a.lanes.get(lane) else { return Vec::new() };
+            let mut v = Vec::new();
+            let chans: Vec<usize> = target.channels_of(t.voice).collect();
+            if chans.is_empty() {
+                let why = if target == crate::state::Target::None {
+                    "A just-music project has no console voices: every part plays in Studio.".to_string()
+                } else {
+                    format!("The {} has no {} voice.", target.label(), tracks::kind_name(t.voice))
+                };
+                v.push(MenuItem::new(MenuAction::Info, "No voice of this kind").off_if(true, &why));
+            }
+            for c in chans {
+                let owner = a.channel_owner(Chan(c)).filter(|&o| o != TrackIx(lane));
+                let label = match owner {
+                    Some(o) => format!("{}  ({})", tracks::channel_name(c), a.lanes[o.0].name),
+                    None => tracks::channel_name(c).to_string(),
+                };
+                let mut it = MenuItem::new(MenuAction::SetChannel(lane, Some(c)), label).checked(t.channel == Some(c));
+                if let Some(o) = owner {
+                    it = it.off_if(true, &format!("\"{}\" plays on it: move that part to another voice first.", a.lanes[o.0].name));
+                }
+                v.push(it);
+            }
+            v.push(MenuItem::sep());
+            v.push(MenuItem::new(MenuAction::SetChannel(lane, None), tracks::STUDIO_ONLY_BADGE).checked(t.channel.is_none()));
+            v
+        })
+    }
+
+    /// Puts track `lane` on channel `chan` (`None`: *Studio*). No question
+    /// first and nothing reset (spec §2): the fader, pan and notes stay, and
+    /// the checker marks what the hardware won't play the same way.
+    pub(crate) fn set_channel_cmd(&mut self, _cx: &mut EventContext, lane: usize, chan: Option<usize>) {
+        let Some((name, now, voice)) = self.s.arrangement.with_untracked(|a| a.lanes.get(lane).map(|l| (l.name.clone(), l.channel, l.voice))) else { return };
+        match chan {
+            None => {
+                if now.is_none() {
+                    return;
+                }
+                self.s.arrangement.update(|a| a.make_studio(lane));
+                self.commit();
+                self.set_status(format!("\"{name}\" plays in Studio only now: you hear it on the Studio side; the NES leaves it out."));
+            }
+            Some(c) => {
+                if self.s.arrangement.with_untracked(|a| a.lanes.get(lane).is_some_and(|l| l.voiceless)) {
+                    return self.set_status(format!("\"{name}\" has no voice type: it plays in Studio only."));
+                }
+                if now == Some(c) || VoiceKind::of_lane(c) != voice || !self.s.target.get_untracked().has_channel(c) {
+                    return;
+                }
+                if self.s.arrangement.with_untracked(|a| a.channel_owner(Chan(c)).is_some_and(|o| o != TrackIx(lane))) {
+                    return self.set_status(format!("{} is taken: move its part to another voice first.", tracks::channel_name(c)));
+                }
+                self.s.arrangement.update(|a| a.set_channel(lane, c));
+                self.commit();
+                self.set_status(format!("\"{name}\" plays on {}.", tracks::channel_name(c)));
+            }
+        }
+        if crate::dev::enabled() {
+            let l = self.s.arrangement.with_untracked(|a| a.lanes.get(lane).map(|l| (l.channel, l.vol_db, l.pan)));
+            eprintln!("dev: channel track {lane} -> {l:?}");
+        }
+    }
+}
+
+// ───────────────────────────── Profile conflicts ─────────────────────────────
+
+/// One note that breaks a locked track's hardware rules: (track, clip, note).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Conflict {
+    pub kind: u8,
+    pub track: usize,
+    pub clip: u32,
+    pub note: u32,
+}
+
+pub(crate) fn kind_code(k: WarnKind) -> u8 {
+    WarnKind::ALL.iter().position(|x| *x == k).unwrap_or(0) as u8
+}
+
+fn osc_of(chan: usize) -> Option<chip::pitch::Osc> {
+    use chip::pitch::Osc;
+    match chan {
+        0 | 1 => Some(Osc::Pulse),
+        2 => Some(Osc::Triangle),
+        5 | 6 => Some(Osc::Vrc6Pulse),
+        7 => Some(Osc::Saw),
+        _ => None,
+    }
+}
+
+/// Whether console channel `chan` can play `pitch` (melodic channels: a
+/// period exists; noise and DPCM rows always map).
+pub fn playable(chan: Chan, pitch: u8) -> bool {
+    osc_of(chan.0).is_none_or(|o| chip::pitch::period_for(o, pitch).is_some())
+}
+
+/// The nearest playable pitch by whole octaves (the Fit for a range conflict).
+pub fn fold_into_range(chan: Chan, pitch: u8) -> u8 {
+    let mut p = pitch as i32;
+    for _ in 0..12 {
+        if playable(chan, p as u8) {
+            break;
+        }
+        p += if p < 60 { 12 } else { -12 };
+        p = p.clamp(0, 127);
+    }
+    p as u8
+}
+
+/// Every note on a locked track (in the profile) that the hardware can't
+/// play as written: a chord or overlap (one note at a time), a pitch out of
+/// the channel's range, a DPCM row with no sample.
+pub fn conflicts(a: &crate::state::Arrangement, chip: crate::state::Target) -> Vec<Conflict> {
+    let mut out = Vec::new();
+    for c in &a.clips {
+        let Some(t) = a.lanes.get(c.lane) else { continue };
+        let Some(chan) = t.channel else { continue };
+        if !chip.has_channel(chan) {
+            continue;
+        }
+        let notes: Vec<&crate::notes::Note> = c.audible_notes().collect();
+        for (i, n) in notes.iter().enumerate() {
+            // A note that starts before the previous one ends, or at the same time.
+            if i > 0 && notes[..i].iter().any(|m| m.end().min(c.len_ticks) > n.start) {
+                out.push(Conflict { kind: kind_code(WarnKind::Chord), track: c.lane, clip: c.id, note: n.id });
+            }
+            if !playable(Chan(chan), n.pitch) {
+                out.push(Conflict { kind: kind_code(WarnKind::Range), track: c.lane, clip: c.id, note: n.id });
+            }
+            if chan == chip::driver::LANE_DMC {
+                let fixed = t.params[chip::driver::ParamId::Sample as usize];
+                let slot = if fixed >= 0 { fixed as usize } else { chip::samples::sample_for_pitch(n.pitch) };
+                let present = slot < chip::samples::BUILTIN_COUNT || a.samples.get(slot - chip::samples::BUILTIN_COUNT).is_some_and(|s| s.is_some());
+                if !present {
+                    out.push(Conflict { kind: kind_code(WarnKind::Dpcm), track: c.lane, clip: c.id, note: n.id });
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+impl AppState {
+    // CR1: the profile warnings (`warn::show`) are no longer asked: a native
+    // question blocked the window (`no_ask.rs`); the status line says it.
+
+    /// Before an edit is committed: new conflicts on locked tracks ask first
+    /// (§5.5). Returns false if the edit was cancelled (the document went
+    /// back to the last undo step). Conflicts that were already there (an old
+    /// file) never ask: they show as a status-bar problem.
+    pub(crate) fn resolve_conflicts(&mut self) -> bool {
+        // Phase A spec §2: no ask-first dialog (UX.md M4, M7 are gone); the
+        // checker marks the note and offers Fit to hardware from the mark.
+        let chip = self.s.target.get_untracked();
+        self.conflicts_seen = self.s.arrangement.with_untracked(|a| conflicts(a, chip));
+        true
+    }
+
+    /// The report panel's Go to (T58): selects where finding `index` is. A
+    /// note opens its clip in the piano roll with the note selected and in
+    /// view; a device or studio control shows the track's device panel; a
+    /// strip shows the mixer; a track just selects it.
+    pub(crate) fn report_jump(&mut self, cx: &mut EventContext, index: usize) {
+        let Some(j) = self.s.checked.with_untracked(|c| crate::checker::panel::jump_of(c, index)) else { return };
+        self.s.report_open.set(false);
+        if j.lane >= self.s.arrangement.with_untracked(|a| a.lanes.len()) {
+            return;
+        }
+        self.select_track(j.lane, crate::edit::TrackPick::Only);
+        if j.strip {
+            cx.emit(crate::AppEvent::ShowMixer(true));
+            return;
+        }
+        cx.emit(crate::AppEvent::ShowMixer(false));
+        if let Some((clip, note)) = j.note {
+            self.open_piano(clip);
+            let start = self.s.arrangement.with_untracked(|a| a.clip(clip).and_then(|c| c.notes.iter().find(|n| n.id == note).map(|n| n.start))).unwrap_or(0);
+            self.s.piano.update(|p| {
+                p.sel = vec![note];
+                p.scroll_ticks = (start as f64 - 120.0).max(0.0);
+            });
+        } else {
+            // The device panel shows for a selected clip of the track.
+            self.close_piano();
+            let first = self.s.arrangement.with_untracked(|a| a.clips.iter().filter(|c| c.lane == j.lane).min_by_key(|c| (c.start_ticks, c.id)).map(|c| c.id));
+            if let Some(id) = first {
+                self.s.arrangement.update(|a| a.selection = vec![id]);
+            }
+        }
+    }
+
+    /// The report panel's Fit (T58): one finding's, or every finding's that
+    /// has one (`None`), as one undo step.
+    pub(crate) fn report_fit(&mut self, index: Option<usize>) {
+        let plan = self.s.checked.with_untracked(|c| crate::checker::panel::fit_plan(c, index));
+        if plan.is_empty() {
+            return;
+        }
+        let mut done = 0;
+        // Every fix keeps the part's original (Studio | NES spec §4, SN5).
+        self.s.arrangement.update(|a| done = crate::parts::apply_fit_keeping(a, &plan));
+        self.set_status(format!("Fixed {done} note(s) for the NES. Your original is kept."));
+    }
+
+    fn track_name(&self, lane: usize) -> String {
+        self.s.arrangement.with_untracked(|a| a.lanes.get(lane).map(|l| l.name.clone())).unwrap_or_default()
+    }
+
+    /// Go back to my original (SN5): one undo step; the marks come back.
+    pub(crate) fn go_back_original(&mut self, lane: usize) {
+        self.listening = None;
+        let mut back = None;
+        self.s.arrangement.update(|a| back = crate::parts::go_back(a, lane));
+        if back.is_some() {
+            self.commit();
+            self.set_status(format!("{} is back as you wrote it.", self.track_name(lane)));
+        }
+    }
+
+    /// Forget my original (SN5): frees it; one undo step.
+    pub(crate) fn forget_original(&mut self, lane: usize) {
+        self.listening = None;
+        let mut gone = false;
+        self.s.arrangement.update(|a| gone = crate::parts::forget(a, lane));
+        if gone {
+            self.commit();
+            self.set_status(format!("Forgot the original of {}. The fixed part stays.", self.track_name(lane)));
+        }
+    }
+
+    /// Listen to my original (SN5): plays the part as written from the
+    /// playhead until stopped; nothing in the song changes.
+    pub(crate) fn listen_original(&mut self, lane: usize) {
+        let Some(id) = self.s.arrangement.with_untracked(|a| a.lanes.get(lane).filter(|l| l.original.is_some()).map(|l| l.id)) else { return };
+        self.listening = Some(id);
+        let t = self.s.transport.get_untracked();
+        if !t.playing {
+            self.send(engine::Command::Seek(t.playhead_ticks));
+            self.send(engine::Command::Play);
+            self.s.transport.update(|t| t.playing = true);
+        }
+        self.set_status(format!("Listening to your original of {}. Nothing has changed.", self.track_name(lane)));
+    }
+}

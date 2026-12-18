@@ -1,0 +1,26 @@
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2021"
+description = "Cartwave, a chiptune music workstation, by Jeffrey Scott Frederick: the standalone app."
+license = "MIT OR Apache-2.0"
+authors = ["Jeffrey Scott Frederick"]
+homepage = "https://github.com/jeffreyfrederick/cartwave"
+
+[dependencies]
+vizia = { workspace = true }
+ui = { path = "../ui" }
+engine = { path = "../engine" }
+
+# The executable is `cartwave` (`cartwave.exe` on Windows, where names are
+# case-insensitive). The package keeps the name `app` (`cargo build -p app`).
+[[bin]]
+name = "cartwave"
+path = "src/main.rs"
+
+# For the macOS bundle when there is one (RENAME.md): its identifier, the same
+# string as the Windows app id (`ui::identity::APP_ID`).
+[package.metadata.bundle]
+name = "Cartwave"
+identifier = "com.jeffreyscottfrederick.cartwave"
+copyright = "© 2026 Jeffrey Scott Frederick"

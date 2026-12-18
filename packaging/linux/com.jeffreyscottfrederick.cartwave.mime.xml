@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Cartwave's project file type (shared-mime-info). The desktop entry's MimeType= and the AppStream
+     metadata's <provides> name this type, so a desktop that installs it (a distribution package, or an
+     AppImage integration tool) opens a double-clicked project in Cartwave. `.chipdaw` is the same format
+     from before the rename (file::LEGACY_EXTENSION), which Cartwave opens forever. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-cartwave">
+    <comment>Cartwave project</comment>
+    <sub-class-of type="application/json"/>
+    <generic-icon name="audio-x-generic"/>
+    <glob pattern="*.cartwave"/>
+    <glob pattern="*.chipdaw"/>
+  </mime-type>
+</mime-info>

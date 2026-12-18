@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.jeffreyscottfrederick.cartwave</id>
+  <name>Cartwave</name>
+  <summary>A chiptune DAW: hear your song exactly as a real NES plays it</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <developer id="com.jeffreyscottfrederick">
+    <name>Jeffrey Scott Frederick</name>
+  </developer>
+  <description>
+    <p>Cartwave is a chiptune DAW. You write music the way you would in a modern DAW, with an arrangement, a piano roll, a mixer and a preset browser, and one switch, Studio | NES, lets you hear the song exactly as a real NES plays it.</p>
+  </description>
+  <launchable type="desktop-id">com.jeffreyscottfrederick.cartwave.desktop</launchable>
+  <url type="homepage">https://github.com/jeffreyfrederick/cartwave</url>
+  <url type="bugtracker">https://github.com/jeffreyfrederick/cartwave/issues</url>
+  <provides>
+    <binary>cartwave</binary>
+    <mediatype>application/x-cartwave</mediatype>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <screenshots>
+    <!-- The README's pictures (docs/screens/readme), as GitHub serves them from main. -->
+    <screenshot type="default">
+      <caption>Write a whole song, part by part, in one window</caption>
+      <image type="source" width="1600" height="1000">https://raw.githubusercontent.com/jeffreyfrederick/cartwave/main/docs/screens/readme/hero-arrangement.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>One switch to hear it the way a real NES plays it</caption>
+      <image type="source" width="1600" height="1000">https://raw.githubusercontent.com/jeffreyfrederick/cartwave/main/docs/screens/readme/switch-nes.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Listen to a fix first, then apply it</caption>
+      <image type="source" width="1600" height="1000">https://raw.githubusercontent.com/jeffreyfrederick/cartwave/main/docs/screens/readme/fix-list.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Draw melodies note by note, with a volume for every note</caption>
+      <image type="source" width="1600" height="1000">https://raw.githubusercontent.com/jeffreyfrederick/cartwave/main/docs/screens/readme/hero-piano-roll.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Export audio, an NES music file, a cartridge ROM, game code or MIDI</caption>
+      <image type="source" width="1600" height="1000">https://raw.githubusercontent.com/jeffreyfrederick/cartwave/main/docs/screens/readme/export.png</image>
+    </screenshot>
+  </screenshots>
+  <releases>
+    <!-- RELEASE DATE: fill in on tag day as YYYY-MM-DD (the one place the date is set). Until then
+         packaging/linux/build-appimage.sh refuses to build. The version must match crates/app/Cargo.toml. -->
+    <release version="1.0.0" date="2026-12-17"/>
+  </releases>
+</component>

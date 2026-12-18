@@ -1,0 +1,49 @@
+[package]
+name = "ui"
+version = "1.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["Jeffrey Scott Frederick"]
+homepage = "https://github.com/jeffreyfrederick/cartwave"
+
+[dependencies]
+vizia = { workspace = true }
+engine = { path = "../engine" }
+chip = { path = "../chip" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1"
+# common-controls-v6: the save prompt's Save / Don't Save / Cancel buttons
+# (a task dialog; the binaries embed the manifest it needs, see build.rs).
+rfd = { version = "0.18", features = ["common-controls-v6"] }
+# EBU R128 loudness for the export's loudness option (MIT).
+ebur128 = "0.1.11"
+# Native menu bar for the standalone app (MIT OR Apache-2.0; FEASIBILITY.md §1).
+# Optional so a plugin build can leave it out.
+muda = { version = "0.22", default-features = false, optional = true }
+# The main window's native handle for the menu bar (already in the tree via
+# winit, rfd and muda; MIT OR Apache-2.0 OR Zlib).
+raw-window-handle = "0.6"
+# MIDI input (RC1, batch 6 spec §1.4; owner d-2026-12-13-8): ALSA sequencer on
+# Linux, CoreMIDI on macOS, WinMM on Windows (MIT). Default features: no JACK.
+midir = "0.11.2"
+# The fixed-size rings MIDI messages travel in (already in the tree via the
+# engine; MIT OR Apache-2.0).
+rtrb = "0.4.1"
+
+# Dark popup menus (Settings > Display > Dark menus; docs/design/DARK-MENUS.md):
+# owner-drawn items through documented Win32 calls. Already in the tree via
+# muda and winit (MIT OR Apache-2.0); the version muda uses.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+default = ["menus"]
+menus = ["dep:muda", "dep:windows-sys"]
